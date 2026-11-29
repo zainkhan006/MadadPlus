@@ -35,6 +35,10 @@ import 'provider_notifier.dart';
   return (km: metres / 1000, minutes: minutes);
 }
 
+enum ProviderSortBy { rating, distance }
+
+typedef _Coordinates = ({double lat, double lng});
+
 enum EmergencyScreen {
   splash,
   onboarding,
@@ -103,16 +107,18 @@ class EmergencyRequestState extends ChangeNotifier {
   static const geminiApiKey = String.fromEnvironment('GEMINI_API_KEY');
   static const geminiTranscribeModel = 'gemini-3.5-transcribe';
   static const geminiTextModel = 'gemini-3.5-flash';
-  static const _nominatimAgent = 'MadadPlus-mobile/1.0';
+  static const _mapServiceAgent = 'MadadPlus-mobile/1.0';
   static const _incidents = {'Cardiac', 'Accident', 'Injury', 'Medical'};
   static const _closedCallStatuses = {'COMPLETED', 'CANCELLED'};
   static const defaultHomeTitle = 'Karachi, DHA Phase 5';
   static const _homePlacesKey = 'homePlaces';
   static const _homeChosenKey = 'homeChosen';
+  static const _providerSortKey = 'providerSort';
   static const _emergencyRequestsKey = 'emergencyRequests';
   static const _domesticHistoryKey = 'domesticHistory';
   static const _declinedJobsKey = 'declinedProviderJobs';
   static const _savedHospitalsKey = 'savedHospitals';
+  static const _sessionKey = 'mobileSession';
   static const reconnectWait = Duration(seconds: 30);
   static const offlineNoticeTime = Duration(seconds: 3);
 
@@ -122,15 +128,17 @@ class EmergencyRequestState extends ChangeNotifier {
     ProviderNotifier? providerNotifier,
     String? demoUserId,
     Future<({double lat, double lng})?> Function()? positionReader,
+    Future<http.Response> Function(Uri)? providerDistanceGet,
     Stream<bool>? radioStream,
   }) : _emergencyService = emergencyService ?? EmergencyService(),
        _emergencySocketService = socketService ?? EmergencySocketService(),
        _providerNotifier = providerNotifier,
        _positionReader = positionReader ?? _readPhonePosition,
+       _providerDistanceGet = providerDistanceGet ?? _getProviderDistance,
        demoUserId = demoUserId ?? const String.fromEnvironment('DEMO_USER_ID') {
-    loadHomePlaces();
     loadSavedHospitals();
     _historyLoad = loadRequestHistory();
+    sessionRestored = _restoreSession();
     _radioWatch = (radioStream ?? _phoneRadio()).listen(_radioChanged);
   }
 
@@ -148,6 +156,9 @@ class EmergencyRequestState extends ChangeNotifier {
         results.contains(ConnectivityResult.mobile);
   }
 
+  static Future<http.Response> _getProviderDistance(Uri uri) =>
+      http.get(uri, headers: {'User-Agent': _mapServiceAgent});
+
   late final StreamSubscription<bool> _radioWatch;
   Timer? _offlineTimer;
   bool radioUp = true;
@@ -157,6 +168,15 @@ class EmergencyRequestState extends ChangeNotifier {
   double? offlinePinLongitude;
 
   late final Future<void> _historyLoad;
+  late final Future<void> sessionRestored;
+  bool sessionLoading = true;
+  AccountPath? _sessionRole;
+  int _sessionGeneration = 0;
+  bool _disposed = false;
+  bool get hasSession => _sessionRole != null;
+  bool openingRequest = false;
+  String? openRequestNotice;
+  final Map<String, DomesticJob> _savedDomesticStages = {};
   final EmergencyService _emergencyService;
   final EmergencySocketService _emergencySocketService;
   final ProviderNotifier? _providerNotifier;
@@ -212,6 +232,14 @@ class EmergencyRequestState extends ChangeNotifier {
   List<ProviderRow> providers = [];
   bool providersLoading = false;
   String? providersError;
+  ({ProviderSortBy by, bool ascending})? providerSort;
+  final Future<http.Response> Function(Uri) _providerDistanceGet;
+  // A null entry is a completed lookup with no usable road distance.
+  final Map<_Coordinates, double?> _providerDistances = {};
+  _Coordinates? _providerDistanceOrigin;
+  int _providerDistanceGeneration = 0;
+  bool _providerDistanceRunning = false;
+  DateTime? _lastProviderDistanceRequest;
   String? staffSignInNotice;
   String? callerSignInNotice;
   String? signedInUserId;
@@ -491,7 +519,31 @@ class EmergencyRequestState extends ChangeNotifier {
     currentScreen = screen;
     errorMessage = null;
     domesticNotice = null;
+    if(screen == EmergencyScreen.requests) {
+      openRequestNotice = null;
+    }
+    if(screen == EmergencyScreen.tradeDetail) _refreshProviderDistances();
     notifyListeners();
+  }
+
+  void resumeSession() {
+    unawaited(refreshSavedHospitals());
+    switch(_sessionRole) {
+      case AccountPath.driver:
+        unawaited(loadDriverPortal());
+      case AccountPath.provider:
+        unawaited(loadProviderJobs());
+      case AccountPath.user:
+        if(currentScreen == EmergencyScreen.domesticJob ||
+            currentScreen == EmergencyScreen.costReview && !costFromProvider) {
+          unawaited(_refreshOpenDomestic());
+        }
+        else {
+          unawaited(_catchUpAfterReconnect());
+        }
+      default:
+        break;
+    }
   }
 
   String get callerUserId {
@@ -500,6 +552,145 @@ class EmergencyRequestState extends ChangeNotifier {
       return signedIn;
     }
     return demoUserId;
+  }
+
+  Future<void> _storeSession(AccountPath role, Map<String, Object?> account) async {
+    _sessionRole = role;
+    final generation = ++_sessionGeneration;
+    final prefs = await SharedPreferences.getInstance();
+    if(generation == _sessionGeneration) {
+      await prefs.setString(
+        _sessionKey,
+        jsonEncode({'role': role.name, ...account}),
+      );
+    }
+  }
+
+  Future<void> _restoreSession() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_sessionKey);
+      if(_disposed || currentScreen != EmergencyScreen.splash || raw == null) {
+        return;
+      }
+      final account = jsonDecode(raw);
+      if(account is! Map<String, dynamic> ||
+          account['id'] is! String ||
+          (account['id'] as String).trim().isEmpty) {
+        return;
+      }
+      final id = account['id'] as String;
+      switch(account['role']) {
+        case 'user':
+          final name = account['name'] as String?;
+          final phone = account['phone'] as String?;
+          await switchRequestHistory(id);
+          if(_disposed) {
+            return;
+          }
+          _sessionRole = AccountPath.user;
+          signedInUserId = id;
+          signedInUserName = name;
+          signedInUserPhone = phone;
+          accountPath = AccountPath.user;
+          await loadHomePlaces();
+          if(_disposed) {
+            return;
+          }
+          currentScreen = EmergencyScreen.home;
+          _readDomesticStages(prefs, id);
+        case 'driver':
+          final label = account['label'] as String?;
+          _sessionRole = AccountPath.driver;
+          accountPath = AccountPath.driver;
+          driverId = id;
+          driverAmbulanceLabel = label;
+          currentScreen = EmergencyScreen.driverJob;
+          _connectDriver(id);
+        case 'provider':
+          final profile = ProviderRow.fromJson(account);
+          _sessionRole = AccountPath.provider;
+          accountPath = AccountPath.provider;
+          currentScreen = EmergencyScreen.providerDashboard;
+          chooseProviderProfile(profile);
+      }
+    } on FormatException {
+      // An unreadable saved session cannot identify an account.
+    } on TypeError {
+      // Treat an invalid account record like an absent session.
+    } finally {
+      sessionLoading = false;
+      if(!_disposed) {
+        notifyListeners();
+      }
+    }
+  }
+
+  void _saveProviderSession(ProviderRow provider) {
+    unawaited(_storeSession(AccountPath.provider, {
+      'id': provider.id,
+      'name': provider.name,
+      'status': provider.status,
+      'rating': provider.rating,
+      'inspectionFee': provider.inspectionFee,
+      'specialisationId': provider.specialisationId,
+      'specialisationName': provider.specialisationName,
+      'lat': provider.latitude,
+      'lng': provider.longitude,
+    }));
+  }
+
+  Future<void> _forgetSession() async {
+    _sessionRole = null;
+    final generation = ++_sessionGeneration;
+    final prefs = await SharedPreferences.getInstance();
+    if(generation == _sessionGeneration) {
+      await prefs.remove(_sessionKey);
+    }
+  }
+
+  void signOutCaller() {
+    unawaited(_forgetSession());
+    reset();
+    _emergencySocketService.disconnectDomestic();
+    _offlineTimer?.cancel();
+    _offlineTimer = null;
+    offlineStage = OfflineStage.none;
+    offlinePinLatitude = null;
+    offlinePinLongitude = null;
+    signedInUserId = null;
+    signedInUserName = null;
+    signedInUserPhone = null;
+    homePlaces.clear();
+    homeAddress = null;
+    homeLatitude = null;
+    homeLongitude = null;
+    providerSort = null;
+    _refreshProviderDistances();
+    _historyOwnerId = '';
+    emergencyRequests.clear();
+    domesticHistory.clear();
+    _savedDomesticStages.clear();
+    domesticBooking = null;
+    domesticJob = DomesticJob.idle;
+    chosenProvider = null;
+    domesticDescription = '';
+    domesticAddress = '';
+    domesticPinLatitude = null;
+    domesticPinLongitude = null;
+    domesticScheduledAt = null;
+    domesticPhotoAttached = false;
+    domesticSending = false;
+    settledCostRequestId = null;
+    costWaiting = false;
+    amountOwed = null;
+    presenceCode = null;
+    presenceNotice = null;
+    presenceChecking = false;
+    openingRequest = false;
+    openRequestNotice = null;
+    accountPath = AccountPath.signIn;
+    goTo(EmergencyScreen.login);
   }
 
   Future<void> submitCallerSignIn(String raw) async {
@@ -893,6 +1084,7 @@ class EmergencyRequestState extends ChangeNotifier {
 
   void chooseExistingProvider(ProviderRow provider) {
     providerNameMatches = [];
+    _saveProviderSession(provider);
     chooseProviderProfile(provider);
     startProviderMode(fromProfile: false);
   }
@@ -907,6 +1099,13 @@ class EmergencyRequestState extends ChangeNotifier {
     if(accountPath == AccountPath.driver) {
       final matched = matchedDriver;
       if(matched != null) {
+        final id = matched.driverId;
+        if(id != null && id.isNotEmpty) {
+          unawaited(_storeSession(AccountPath.driver, {
+            'id': id,
+            'label': matched.label,
+          }));
+        }
         chooseDriverAmbulance(matched);
         goTo(EmergencyScreen.driverJob);
         return;
@@ -922,6 +1121,7 @@ class EmergencyRequestState extends ChangeNotifier {
         return;
       }
       if(matched != null) {
+        _saveProviderSession(matched);
         chooseProviderProfile(matched);
         startProviderMode(fromProfile: false, demo: true);
         return;
@@ -930,6 +1130,16 @@ class EmergencyRequestState extends ChangeNotifier {
       return;
     }
 
+    final id = signedInUserId;
+    if(id != null && id.isNotEmpty) {
+      unawaited(_storeSession(AccountPath.user, {
+        'id': id,
+        'name': signedInUserName,
+        'phone': signedInUserPhone,
+      }));
+      unawaited(loadHomePlaces());
+      unawaited(_loadDomesticStages(id));
+    }
     goTo(EmergencyScreen.home);
   }
 
@@ -958,11 +1168,11 @@ class EmergencyRequestState extends ChangeNotifier {
     domesticSpecificIssue = 'Water leak';
     domesticPhotoAttached = false;
     chosenProvider = null;
-    goTo(EmergencyScreen.tradeDetail);
     loadProviders();
+    goTo(EmergencyScreen.tradeDetail);
   }
 
-  List<ProviderRow> get providersForTrade {
+  Iterable<ProviderRow> get _filteredProvidersForTrade {
     final trade = domesticTrade.toLowerCase();
     return providers.where((row) {
       final name = row.specialisationName?.toLowerCase() ?? '';
@@ -973,7 +1183,157 @@ class EmergencyRequestState extends ChangeNotifier {
         return electricianFilters.isEmpty || electricianFilters.contains(name);
       }
       return name == trade;
-    }).toList();
+    });
+  }
+
+  List<ProviderRow> get providersForTrade {
+    final filtered = _filteredProvidersForTrade.toList();
+    final sort = providerSort;
+    if(sort == null ||
+        (sort.by == ProviderSortBy.distance &&
+            filtered.any(providerDistanceLoading))) {
+      return filtered;
+    }
+    final indexed = filtered.indexed.toList();
+    indexed.sort((left, right) {
+      final a = sort.by == ProviderSortBy.rating
+          ? left.$2.rating
+          : providerDistanceMetres(left.$2);
+      final b = sort.by == ProviderSortBy.rating
+          ? right.$2.rating
+          : providerDistanceMetres(right.$2);
+      if(a == null && b != null) return 1;
+      if(a != null && b == null) return -1;
+      final comparison = a == null || b == null ? 0 : a.compareTo(b);
+      if(comparison == 0) return left.$1.compareTo(right.$1);
+      return sort.ascending ? comparison : -comparison;
+    });
+    return [for(final entry in indexed) entry.$2];
+  }
+
+  Future<void> applyProviderSort(ProviderSortBy by, {required bool ascending}) async {
+    providerSort = (by: by, ascending: ascending);
+    final owner = _sessionRole == AccountPath.user ? signedInUserId : null;
+    notifyListeners();
+    if(owner != null) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        '$_providerSortKey:$owner',
+        '${by.name}:${ascending ? 'asc' : 'desc'}',
+      );
+    }
+  }
+
+  static _Coordinates? _coordinates(double? lat, double? lng) {
+    if(lat == null || lng == null || !lat.isFinite || !lng.isFinite ||
+        lat.abs() > 90 || lng.abs() > 180) {
+      return null;
+    }
+    return (lat: lat, lng: lng);
+  }
+
+  double? providerDistanceMetres(ProviderRow provider) =>
+      _providerDistances[_coordinates(provider.latitude, provider.longitude)];
+
+  bool providerDistanceLoading(ProviderRow provider) {
+    final destination = _coordinates(provider.latitude, provider.longitude);
+    return _providerDistanceOrigin != null && destination != null &&
+        !_providerDistances.containsKey(destination);
+  }
+
+  void _refreshProviderDistances({bool retryUnavailable = false}) {
+    final origin = _coordinates(homeLatitude, homeLongitude);
+    if(origin != _providerDistanceOrigin) {
+      _providerDistanceOrigin = origin;
+      _providerDistanceGeneration++;
+      _providerDistances.clear();
+    }
+    if(currentScreen != EmergencyScreen.tradeDetail || origin == null ||
+        providersLoading) return;
+    if(retryUnavailable) _providerDistances.removeWhere((_, metres) => metres == null);
+    if(!_providerDistanceRunning &&
+        _filteredProvidersForTrade.any(providerDistanceLoading)) {
+      _providerDistanceRunning = true;
+      unawaited(_loadProviderDistances());
+    }
+  }
+
+  Future<void> _loadProviderDistances() async {
+    try {
+      while(!_disposed && !providersLoading &&
+          currentScreen == EmergencyScreen.tradeDetail) {
+        final origin = _providerDistanceOrigin;
+        if(origin == null) break;
+        final destinations = {
+          for(final provider in _filteredProvidersForTrade)
+            if(providerDistanceLoading(provider))
+              _coordinates(provider.latitude, provider.longitude)!,
+        }.take(20).toList();
+        if(destinations.isEmpty) break;
+        await _loadProviderDistanceBatch(
+          origin, destinations, _providerDistanceGeneration,
+        );
+        if(!_disposed) notifyListeners();
+      }
+    } finally {
+      _providerDistanceRunning = false;
+    }
+  }
+
+  Future<void> _loadProviderDistanceBatch(
+    _Coordinates origin,
+    List<_Coordinates> destinations,
+    int generation,
+  ) async {
+    bool isCurrent() => !_disposed &&
+        generation == _providerDistanceGeneration &&
+        currentScreen == EmergencyScreen.tradeDetail;
+    if(!isCurrent()) return;
+
+    List<dynamic>? distances;
+    try {
+      final last = _lastProviderDistanceRequest;
+      if(last != null) {
+        final delay = const Duration(seconds: 1) - DateTime.now().difference(last);
+        if(delay > Duration.zero) await Future<void>.delayed(delay);
+      }
+      if(!isCurrent()) return;
+
+      final coordinates = [origin, ...destinations]
+          .map((point) => '${point.lng},${point.lat}').join(';');
+      final indices = List.generate(destinations.length, (index) => index + 1);
+      final uri = Uri.parse(
+        'https://router.project-osrm.org/table/v1/driving/$coordinates'
+        '?sources=0&destinations=${indices.join(';')}&annotations=distance',
+      );
+      _lastProviderDistanceRequest = DateTime.now();
+      final response = await _providerDistanceGet(uri)
+          .timeout(const Duration(seconds: 5));
+      if(!isCurrent()) return;
+      final result = jsonDecode(response.body);
+      if(result is Map) {
+        if(result['code'] == 'NoSegment' && destinations.length > 1) {
+          final middle = destinations.length ~/ 2;
+          await _loadProviderDistanceBatch(origin, destinations.sublist(0, middle), generation);
+          await _loadProviderDistanceBatch(origin, destinations.sublist(middle), generation);
+          return;
+        }
+        final matrix = result['distances'];
+        if(response.statusCode == 200 && result['code'] == 'Ok' &&
+            matrix is List && matrix.length == 1 &&
+            matrix.first is List && matrix.first.length == destinations.length) {
+          distances = matrix.first as List;
+        }
+      }
+    } on Exception {
+      // A route lookup can fail independently of the provider list.
+    }
+    if(!isCurrent()) return;
+    for(var index = 0; index < destinations.length; index++) {
+      final metres = distances?[index];
+      _providerDistances[destinations[index]] =
+          metres is num && metres.isFinite && metres >= 0 ? metres.toDouble() : null;
+    }
   }
 
   List<String> get providerTradeNames {
@@ -1026,6 +1386,7 @@ class EmergencyRequestState extends ChangeNotifier {
       providersError = 'The provider list could not be loaded. Try again.';
     } finally {
       providersLoading = false;
+      _refreshProviderDistances(retryUnavailable: providersError == null);
       notifyListeners();
     }
   }
@@ -1082,6 +1443,7 @@ class EmergencyRequestState extends ChangeNotifier {
         !providersForTrade.any((row) => row.id == chosen.id)) {
       chosenProvider = null;
     }
+    _refreshProviderDistances();
     notifyListeners();
   }
 
@@ -1132,6 +1494,7 @@ class EmergencyRequestState extends ChangeNotifier {
         address: domesticAddress.trim(),
         lat: domesticPinLatitude,
         lng: domesticPinLongitude,
+        scheduledAt: domesticScheduledAt,
       );
       domesticBooking = booking;
       final existing = domesticHistory.indexWhere(
@@ -1156,10 +1519,7 @@ class EmergencyRequestState extends ChangeNotifier {
       }
       saveDomesticHistory();
       domesticJob = DomesticJob.searching;
-      _emergencySocketService.connectDomestic(
-        requestId: booking.requestId,
-        onBooking: _receiveUserBooking,
-      );
+      _connectDomestic(booking.requestId);
       currentScreen = EmergencyScreen.domesticJob;
     } on ApiException catch (error) {
       domesticNotice = error.message;
@@ -1171,6 +1531,236 @@ class EmergencyRequestState extends ChangeNotifier {
       domesticSending = false;
       notifyListeners();
     }
+  }
+
+  void _connectDomestic(String id) {
+    final generation = _sessionGeneration;
+    _emergencySocketService.connectDomestic(
+      requestId: id,
+      onBooking: (booking, [event = '']) {
+        if(generation == _sessionGeneration && domesticBooking?.requestId == id) {
+          _receiveUserBooking(booking, event);
+        }
+      },
+    );
+  }
+
+  Future<void> _refreshOpenDomestic() async {
+    final owner = signedInUserId;
+    final id = domesticBooking?.requestId;
+    if(owner == null || id == null) {
+      return;
+    }
+    final generation = _sessionGeneration;
+    final before = currentScreen;
+    try {
+      final booking = await _emergencyService.loadDomesticRequest(id);
+      if(!_disposed && generation == _sessionGeneration &&
+          currentScreen == before && domesticBooking?.requestId == id &&
+          booking.requestId == id && booking.userId == owner) {
+        final eventAt = domesticBooking?.updatedAt;
+        if(eventAt == null || booking.updatedAt == null ||
+            !booking.updatedAt!.isBefore(eventAt)) {
+          _receiveUserBooking(booking);
+        }
+      }
+    } catch (_) {
+      // Keep the current screen and let the socket reconnect.
+    }
+  }
+
+  bool canOpenEmergency(String id, String status) =>
+      _sessionRole == AccountPath.user &&
+      id.isNotEmpty &&
+      !_closedCallStatuses.contains(status);
+
+  bool canOpenDomestic(String id, String status) =>
+      _sessionRole == AccountPath.user && id.isNotEmpty &&
+      (status == 'Ongoing' || _savedDomesticStages.containsKey(id));
+
+  String _domesticStagePrefix(String owner) => 'domesticStage:$owner:';
+
+  Future<void> _loadDomesticStages(String owner) async {
+    final prefs = await SharedPreferences.getInstance();
+    if(!_disposed && hasSession && signedInUserId == owner) {
+      _readDomesticStages(prefs, owner);
+      notifyListeners();
+    }
+  }
+
+  void _readDomesticStages(SharedPreferences prefs, String owner) {
+    final prefix = _domesticStagePrefix(owner);
+    _savedDomesticStages.clear();
+    for(final key in prefs.getKeys().where((key) => key.startsWith(prefix))) {
+      final stage = prefs.getString(key);
+      if(stage == DomesticJob.inProgress.name || stage == DomesticJob.presence.name) {
+        _savedDomesticStages[key.substring(prefix.length)] =
+            stage == DomesticJob.presence.name ? DomesticJob.presence : DomesticJob.inProgress;
+      }
+    }
+  }
+
+  Future<void> _saveDomesticStage(String id, DomesticJob? stage) async {
+    final owner = signedInUserId;
+    if(_sessionRole != AccountPath.user || owner == null) {
+      return;
+    }
+    if(stage == null) {
+      _savedDomesticStages.remove(id);
+    }
+    else {
+      _savedDomesticStages[id] = stage;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    final key = '${_domesticStagePrefix(owner)}$id';
+    if(stage == null) {
+      await prefs.remove(key);
+    }
+    else {
+      await prefs.setString(key, stage.name);
+    }
+  }
+
+  Future<void> openSavedCallerRequest(String id, {required bool emergency}) async {
+    final owner = signedInUserId;
+    if(_sessionRole != AccountPath.user || owner == null || openingRequest ||
+        currentScreen != EmergencyScreen.requests) {
+      return;
+    }
+    if(emergency
+        ? !emergencyRequests.any((item) =>
+            item.id == id && canOpenEmergency(id, item.status))
+        : !domesticHistory.any((item) =>
+            item.id == id && canOpenDomestic(id, item.status))) {
+      return;
+    }
+    final generation = _sessionGeneration;
+    openingRequest = true;
+    openRequestNotice = null;
+    notifyListeners();
+    try {
+      if(emergency) {
+        final call = await _emergencyService.loadEmergencyRequest(id);
+        if(!_canOpenRequest(generation)) {
+          return;
+        }
+        if(call.requestId != id ||
+            (call.callerPhone != null && signedInUserPhone != null &&
+                !_sameStaffPhone(call.callerPhone, signedInUserPhone!))) {
+          openRequestNotice = 'This request could not be opened.';
+          return;
+        }
+        _showSavedEmergency(call);
+      }
+      else {
+        final booking = await _emergencyService.loadDomesticRequest(id);
+        if(!_canOpenRequest(generation)) {
+          return;
+        }
+        if(booking.requestId != id || booking.userId != owner) {
+          openRequestNotice = 'This request could not be opened.';
+          return;
+        }
+        final info = domesticHistory.firstWhere((item) => item.id == id);
+        final previous = domesticBooking?.requestId == id ? domesticJob : null;
+        domesticBooking = booking;
+        domesticTrade = booking.specialisationName ?? info.trade;
+        domesticAddress = booking.address;
+        domesticPinLatitude = booking.lat;
+        domesticPinLongitude = booking.lng;
+        if(previous == null) {
+          settledCostRequestId = null;
+          amountOwed = null;
+          presenceCode = null;
+          domesticJob = DomesticJob.searching;
+        }
+        if(booking.status == 'CANCELLED') {
+          _markDomesticCancelled(id);
+          domesticBooking = null;
+          domesticJob = DomesticJob.idle;
+          openRequestNotice = 'This request was cancelled.';
+          return;
+        }
+        _receiveUserBooking(booking);
+        if(previous == null && booking.receiptStatus == 'ACCEPTED' &&
+            _savedDomesticStages[id] == DomesticJob.presence) {
+          domesticJob = DomesticJob.presence;
+        }
+        _connectDomestic(id);
+        if(currentScreen == EmergencyScreen.requests) {
+          goTo(EmergencyScreen.domesticJob);
+        }
+      }
+    } catch (_) {
+      if(_canOpenRequest(generation)) {
+        openRequestNotice = 'This request could not be loaded. Try again.';
+      }
+    } finally {
+      if(!_disposed && generation == _sessionGeneration) {
+        openingRequest = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  bool _canOpenRequest(int generation) =>
+      !_disposed && generation == _sessionGeneration &&
+      currentScreen == EmergencyScreen.requests;
+
+  void _showSavedEmergency(EmergencyCall call) {
+    _arrivalTimer?.cancel();
+    clearRoute();
+    hospitalName = null;
+    hospitalAddress = null;
+    callerMessage = null;
+    hospitalError = null;
+    resolvedAddress = call.pickupAddress;
+    pinLatitude = call.pickupLatitude;
+    pinLongitude = call.pickupLongitude;
+    selectedDetail = call.emergencyDescription;
+    peopleNeedingHelp = call.peopleCount;
+    additionalDetails = call.additionalDetails;
+    final restored = EmergencyRequestResult(
+      requestId: call.requestId,
+      status: call.status,
+      assignedAmbulance: call.assignment,
+      consideredNearest: null,
+      pickupLatitude: call.pickupLatitude,
+      pickupLongitude: call.pickupLongitude,
+      updatedAt: call.updatedAt,
+    );
+    result = restored;
+    requestId = call.requestId;
+    outcome = createEmergencyOutcome(restored);
+    rememberEmergencyRequest();
+    _disconnectFromRequest();
+    if(call.status == 'CANCELLED') {
+      openRequestNotice = 'This request was cancelled.';
+      return;
+    }
+    if(call.status == 'COMPLETED') {
+      goTo(EmergencyScreen.emergencyComplete);
+      return;
+    }
+    if(_hospitalLegStatuses.contains(call.status) && call.hospitalName != null &&
+        call.hospitalAddress != null) {
+      receivePickup(call);
+    }
+    else if(restored.assignedAmbulance != null) {
+      currentScreen = EmergencyScreen.emergencyAssigned;
+      beginCallerLeg(restored);
+      _startArrivalSimulation();
+    }
+    else {
+      currentScreen = EmergencyScreen.emergencyBusy;
+    }
+    _connectToRequest(call.requestId);
+  }
+
+  void _markDomesticCancelled(String id) {
+    unawaited(_saveDomesticStage(id, null));
+    domesticHistory.removeWhere((item) => item.id == id && item.status == 'Ongoing');
+    unawaited(saveDomesticHistory());
   }
 
   void _receiveUserBooking(DomesticBooking booking, [String event = '']) {
@@ -1191,18 +1781,21 @@ class EmergencyRequestState extends ChangeNotifier {
       if(domesticJob == DomesticJob.inProgress) {
         presenceCode = null;
         domesticJob = DomesticJob.presence;
+        unawaited(_saveDomesticStage(booking.requestId, domesticJob));
         goTo(EmergencyScreen.domesticJob);
       }
       notifyListeners();
       return;
     }
     if(event == 'domestic.work_finished') {
+      unawaited(_saveDomesticStage(booking.requestId, null));
       presenceCode = null;
       domesticJob = DomesticJob.complete;
       goTo(EmergencyScreen.domesticJob);
       return;
     }
     if(booking.status == 'CANCELLED') {
+      _markDomesticCancelled(booking.requestId);
       _emergencySocketService.disconnectDomestic();
       domesticBooking = null;
       domesticJob = DomesticJob.idle;
@@ -1265,10 +1858,14 @@ class EmergencyRequestState extends ChangeNotifier {
     saveDomesticHistory();
     if(accepted) {
       domesticJob = DomesticJob.inProgress;
+      if(_savedDomesticStages[booking.requestId] != DomesticJob.presence) {
+        unawaited(_saveDomesticStage(booking.requestId, domesticJob));
+      }
       goTo(EmergencyScreen.domesticJob);
       return;
     }
     domesticJob = DomesticJob.complete;
+    unawaited(_saveDomesticStage(booking.requestId, null));
     goTo(EmergencyScreen.domesticJob);
   }
 
@@ -1285,6 +1882,7 @@ class EmergencyRequestState extends ChangeNotifier {
     final booking = domesticBooking;
     if(booking != null && booking.status == 'PENDING') {
       _cancelPendingBooking(booking.requestId);
+      _markDomesticCancelled(booking.requestId);
     }
     _emergencySocketService.disconnectDomestic();
     domesticBooking = null;
@@ -1452,6 +2050,9 @@ class EmergencyRequestState extends ChangeNotifier {
   }
 
   void leaveProviderMode() {
+    if(_sessionRole == AccountPath.provider) {
+      return;
+    }
     providerDemo = false;
     providerTrade = null;
     goTo(providerFromProfile ? EmergencyScreen.home : EmergencyScreen.login);
@@ -1468,9 +2069,14 @@ class EmergencyRequestState extends ChangeNotifier {
     declinedJobIds.clear();
     activeJobId = null;
     providerDuty = ProviderDuty.available;
+    final generation = _sessionGeneration;
     _emergencySocketService.connectProvider(
       providerId: provider.id,
-      onBooking: _receiveProviderBooking,
+      onBooking: (booking, [event = '']) {
+        if(generation == _sessionGeneration && providerProfile?.id == provider.id) {
+          _receiveProviderBooking(booking, event);
+        }
+      },
     );
     _providerNotifier?.start(onTap: openIncomingRequests);
     _restoreProviderJobs(provider.id);
@@ -1485,6 +2091,9 @@ class EmergencyRequestState extends ChangeNotifier {
 
   Future<void> _readDeclinedJobs(String providerId) async {
     final prefs = await SharedPreferences.getInstance();
+    if(_disposed || providerProfile?.id != providerId) {
+      return;
+    }
     final raw = prefs.getString(_declinedJobsKey);
     final decoded = raw == null ? null : jsonDecode(raw);
     declinedJobIds.clear();
@@ -1515,14 +2124,50 @@ class EmergencyRequestState extends ChangeNotifier {
 
   Future<void> _restoreProviderJobs(String providerId) async {
     await _readDeclinedJobs(providerId);
-    await loadProviderJobs();
+    if(!_disposed && providerProfile?.id == providerId) {
+      await loadProviderJobs();
+    }
+  }
+
+  Future<void> _saveProviderActiveJob(String? id) async {
+    final providerId = providerProfile?.id;
+    if(_sessionRole != AccountPath.provider || providerId == null) {
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    final key = 'providerActiveJob:$providerId';
+    if(id == null) {
+      await prefs.remove(key);
+    }
+    else {
+      await prefs.setString(key, id);
+    }
   }
 
   void signOutProvider() {
+    if(_sessionRole == AccountPath.provider) {
+      unawaited(_forgetSession());
+    }
     _emergencySocketService.disconnectProvider();
     providerProfile = null;
     providerJobs = [];
     activeJobId = null;
+    openedJobId = null;
+    finishedJobId = null;
+    declinedJobIds.clear();
+    providerPaidText = null;
+    providerPaidBy = null;
+    amountOwed = null;
+    presenceNotice = null;
+    presenceChecking = false;
+    costWaiting = false;
+    providerJobsLoading = false;
+    clearRoute();
+    pendingProviderCnic = '';
+    pendingProviderName = '';
+    pendingProviderPhone = '';
+    pendingProviderAddressLine1 = '';
+    pendingProviderAddressLine2 = '';
     providerDuty = ProviderDuty.available;
     providerDemo = false;
     providerTrade = null;
@@ -1532,16 +2177,38 @@ class EmergencyRequestState extends ChangeNotifier {
 
   Future<void> loadProviderJobs() async {
     final provider = providerProfile;
-    if(provider == null) {
+    if(provider == null || providerJobsLoading) {
       return;
     }
+    final generation = _sessionGeneration;
+    bool isCurrent() => !_disposed && generation == _sessionGeneration &&
+        providerProfile?.id == provider.id;
 
     providerJobsLoading = true;
     notifyListeners();
 
     try {
-      providerJobs = await _emergencyService.listProviderRequests(provider.id);
+      final jobs = await _emergencyService.listProviderRequests(provider.id);
+      if(!isCurrent()) {
+        return;
+      }
+      providerJobs = jobs;
+      if(_sessionRole == AccountPath.provider && activeJobId == null) {
+        final prefs = await SharedPreferences.getInstance();
+        if(!isCurrent()) {
+          return;
+        }
+        final saved = _jobById(prefs.getString('providerActiveJob:${provider.id}'));
+        if(saved != null && saved.status == 'ACCEPTED' &&
+            saved.receiptStatus != 'DECLINED' && saved.finishedAt == null) {
+          activeJobId = saved.requestId;
+          providerDuty = ProviderDuty.onJob;
+        }
+      }
       final rows = await _emergencyService.listProviders();
+      if(!isCurrent()) {
+        return;
+      }
       for(final row in rows) {
         if(row.id == provider.id) {
           providerProfile = provider.withRating(row.rating);
@@ -1549,14 +2216,16 @@ class EmergencyRequestState extends ChangeNotifier {
         }
       }
     } on ApiException catch (error) {
-      domesticNotice = error.message;
+      if(isCurrent()) domesticNotice = error.message;
     } on TimeoutException {
-      domesticNotice = 'The job list took too long to load. Try again.';
+      if(isCurrent()) domesticNotice = 'The job list took too long to load. Try again.';
     } catch (_) {
-      domesticNotice = 'The job list could not be loaded. Try again.';
+      if(isCurrent()) domesticNotice = 'The job list could not be loaded. Try again.';
     } finally {
-      providerJobsLoading = false;
-      notifyListeners();
+      if(isCurrent()) {
+        providerJobsLoading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -1851,6 +2520,7 @@ class EmergencyRequestState extends ChangeNotifier {
         domesticBooking = accepted;
       }
       activeJobId = accepted.requestId;
+      unawaited(_saveProviderActiveJob(activeJobId));
       providerDuty = ProviderDuty.onJob;
       startDomesticTrip(accepted);
       goTo(EmergencyScreen.providerEnRoute);
@@ -1869,6 +2539,7 @@ class EmergencyRequestState extends ChangeNotifier {
     }
 
     activeJobId = null;
+    unawaited(_saveProviderActiveJob(null));
     providerDuty = ProviderDuty.available;
   }
 
@@ -1917,6 +2588,10 @@ class EmergencyRequestState extends ChangeNotifier {
     driverOffer = null;
     driverOfferNotice = null;
     clearRoute();
+    _connectDriver(id);
+  }
+
+  void _connectDriver(String id) {
     _emergencySocketService.connectDriver(
       driverId: id,
       onCall: _receiveDriverCall,
@@ -1928,6 +2603,9 @@ class EmergencyRequestState extends ChangeNotifier {
   }
 
   void signOutDriver() {
+    if(_sessionRole == AccountPath.driver) {
+      unawaited(_forgetSession());
+    }
     _emergencySocketService.disconnectDriver();
     driverId = null;
     driverAmbulanceLabel = null;
@@ -1937,6 +2615,8 @@ class EmergencyRequestState extends ChangeNotifier {
     driverCall = null;
     driverOffer = null;
     driverOfferNotice = null;
+    driverLoading = false;
+    driverError = null;
     matchedDriver = null;
     clearRoute();
     goTo(EmergencyScreen.login);
@@ -1984,6 +2664,9 @@ class EmergencyRequestState extends ChangeNotifier {
     if(id == null) {
       return;
     }
+    final generation = _sessionGeneration;
+    bool isCurrent() =>
+        !_disposed && generation == _sessionGeneration && driverId == id;
 
     driverLoading = true;
     driverError = null;
@@ -1991,6 +2674,9 @@ class EmergencyRequestState extends ChangeNotifier {
 
     try {
       final portal = await _emergencyService.loadDriverPortal(id);
+      if(!isCurrent()) {
+        return;
+      }
       driverAmbulanceLabel = portal.ambulanceLabel ?? driverAmbulanceLabel;
       final call = portal.activeRequest;
       final openCall = call == null || _closedCallStatuses.contains(call.status)
@@ -2006,14 +2692,16 @@ class EmergencyRequestState extends ChangeNotifier {
       driverCall = openCall;
       syncDriverRoute();
     } on ApiException catch (error) {
-      driverError = error.message;
+      if(isCurrent()) driverError = error.message;
     } on TimeoutException {
-      driverError = 'The driver portal took too long to load. Try again.';
+      if(isCurrent()) driverError = 'The driver portal took too long to load. Try again.';
     } catch (_) {
-      driverError = 'The driver portal could not be loaded. Try again.';
+      if(isCurrent()) driverError = 'The driver portal could not be loaded. Try again.';
     } finally {
-      driverLoading = false;
-      notifyListeners();
+      if(isCurrent()) {
+        driverLoading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -2416,9 +3104,27 @@ class EmergencyRequestState extends ChangeNotifier {
   }
 
   Future<void> loadHomePlaces() async {
+    final owner = _sessionRole == AccountPath.user ? signedInUserId : null;
+    if(owner == null) {
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_homePlacesKey);
+    if(_disposed || signedInUserId != owner || _sessionRole != AccountPath.user) {
+      return;
+    }
+    providerSort = switch(prefs.get('$_providerSortKey:$owner')) {
+      'rating:asc' => (by: ProviderSortBy.rating, ascending: true),
+      'rating:desc' => (by: ProviderSortBy.rating, ascending: false),
+      'distance:asc' => (by: ProviderSortBy.distance, ascending: true),
+      'distance:desc' => (by: ProviderSortBy.distance, ascending: false),
+      _ => null,
+    };
+    final raw = prefs.getString('$_homePlacesKey:$owner');
     final decoded = raw == null ? null : jsonDecode(raw);
+    homePlaces.clear();
+    homeAddress = null;
+    homeLatitude = null;
+    homeLongitude = null;
     if(decoded is List) {
       for(final item in decoded) {
         if(item is Map &&
@@ -2433,7 +3139,7 @@ class EmergencyRequestState extends ChangeNotifier {
         }
       }
     }
-    final chosen = prefs.getString(_homeChosenKey);
+    final chosen = prefs.getString('$_homeChosenKey:$owner');
     for(final place in homePlaces) {
       if(place.address == chosen) {
         homeAddress = place.address;
@@ -2441,6 +3147,7 @@ class EmergencyRequestState extends ChangeNotifier {
         homeLongitude = place.longitude;
       }
     }
+    _refreshProviderDistances();
     notifyListeners();
   }
 
@@ -2458,24 +3165,23 @@ class EmergencyRequestState extends ChangeNotifier {
     homeAddress = address;
     homeLatitude = latitude;
     homeLongitude = longitude;
+    _refreshProviderDistances();
     notifyListeners();
+    final owner = _sessionRole == AccountPath.user ? signedInUserId : null;
+    if(owner == null) {
+      return;
+    }
+    final places = jsonEncode([
+      for(final place in homePlaces)
+        {
+          'address': place.address,
+          'latitude': place.latitude,
+          'longitude': place.longitude,
+        },
+    ]);
     final prefs = await SharedPreferences.getInstance();
-    await _writeHomePlaces(prefs);
-    await prefs.setString(_homeChosenKey, address);
-  }
-
-  Future<void> _writeHomePlaces(SharedPreferences prefs) async {
-    await prefs.setString(
-      _homePlacesKey,
-      jsonEncode([
-        for(final place in homePlaces)
-          {
-            'address': place.address,
-            'latitude': place.latitude,
-            'longitude': place.longitude,
-          },
-      ]),
-    );
+    await prefs.setString('$_homePlacesKey:$owner', places);
+    await prefs.setString('$_homeChosenKey:$owner', address);
   }
 
   Future<void> selectHomePlace(
@@ -2484,9 +3190,14 @@ class EmergencyRequestState extends ChangeNotifier {
     homeAddress = place.address;
     homeLatitude = place.latitude;
     homeLongitude = place.longitude;
+    _refreshProviderDistances();
     notifyListeners();
+    final owner = _sessionRole == AccountPath.user ? signedInUserId : null;
+    if(owner == null) {
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_homeChosenKey, place.address);
+    await prefs.setString('$_homeChosenKey:$owner', place.address);
   }
 
   Future<({double latitude, double longitude, String address})?>
@@ -2543,7 +3254,7 @@ class EmergencyRequestState extends ChangeNotifier {
             'limit': '1',
             'q': trimmed,
           }),
-          headers: {'User-Agent': _nominatimAgent},
+          headers: {'User-Agent': _mapServiceAgent},
         )
         .timeout(const Duration(seconds: 20));
     if(response.statusCode != 200) {
@@ -2579,7 +3290,7 @@ class EmergencyRequestState extends ChangeNotifier {
               'lat': '$latitude',
               'lon': '$longitude',
             }),
-            headers: {'User-Agent': _nominatimAgent},
+            headers: {'User-Agent': _mapServiceAgent},
           )
           .timeout(const Duration(seconds: 20));
       if(response.statusCode != 200) {
@@ -2823,8 +3534,8 @@ class EmergencyRequestState extends ChangeNotifier {
     }
     final prefs = await SharedPreferences.getInstance();
     if(_historyOwnerId.isNotEmpty) {
-      await _writeEmergencyHistory(prefs, _historyOwnerId);
-      await _writeDomesticHistory(prefs, _historyOwnerId);
+      await prefs.setString(_scopedEmergencyKey(_historyOwnerId), _encodeEmergencyHistory());
+      await prefs.setString(_scopedDomesticKey(_historyOwnerId), _encodeDomesticHistory());
     }
     _historyOwnerId = next;
     emergencyRequests.clear();
@@ -2908,10 +3619,7 @@ class EmergencyRequestState extends ChangeNotifier {
     domesticHistory.insertAll(0, stored);
   }
 
-  Future<void> _writeEmergencyHistory(SharedPreferences prefs, String userId) async {
-    await prefs.setString(
-      _scopedEmergencyKey(userId),
-      jsonEncode([
+  String _encodeEmergencyHistory() => jsonEncode([
         for(final request in emergencyRequests)
           {
             'id': request.id,
@@ -2922,14 +3630,9 @@ class EmergencyRequestState extends ChangeNotifier {
             'madeAt': request.madeAt?.toIso8601String(),
             'details': request.details,
           },
-      ]),
-    );
-  }
+      ]);
 
-  Future<void> _writeDomesticHistory(SharedPreferences prefs, String userId) async {
-    await prefs.setString(
-      _scopedDomesticKey(userId),
-      jsonEncode([
+  String _encodeDomesticHistory() => jsonEncode([
         for(final entry in domesticHistory)
           {
             'id': entry.id,
@@ -2940,28 +3643,26 @@ class EmergencyRequestState extends ChangeNotifier {
             'owed': entry.owed,
             'madeAt': entry.madeAt?.toIso8601String(),
           },
-      ]),
-    );
-  }
+      ]);
 
   Future<void> saveEmergencyRequests() async {
-    await _historyLoad;
     final owner = _historyOwnerId;
     if(owner.isEmpty) {
       return;
     }
+    final data = _encodeEmergencyHistory();
     final prefs = await SharedPreferences.getInstance();
-    await _writeEmergencyHistory(prefs, owner);
+    await prefs.setString(_scopedEmergencyKey(owner), data);
   }
 
   Future<void> saveDomesticHistory() async {
-    await _historyLoad;
     final owner = _historyOwnerId;
     if(owner.isEmpty) {
       return;
     }
+    final data = _encodeDomesticHistory();
     final prefs = await SharedPreferences.getInstance();
-    await _writeDomesticHistory(prefs, owner);
+    await prefs.setString(_scopedDomesticKey(owner), data);
   }
 
   void reset() {
@@ -3208,39 +3909,57 @@ class EmergencyRequestState extends ChangeNotifier {
 
   void _connectToRequest(String id) {
     _socketConnected = true;
+    final generation = _sessionGeneration;
+    bool isCurrent() => !_disposed && generation == _sessionGeneration &&
+        requestId == id;
     _emergencySocketService.connect(
       requestId: id,
       onOutcome: (newOutcome) {
+        if(!isCurrent()) {
+          return;
+        }
         outcome = newOutcome;
         notifyListeners();
       },
       onAssigned: (incoming) {
-        if(incoming.requestId != requestId) {
+        if(!isCurrent() || incoming.requestId != id) {
           return;
         }
         result = incoming;
         rememberEmergencyRequest();
         beginCallerLeg(incoming);
-        if(currentScreen == EmergencyScreen.emergencySearch) {
+        if(currentScreen == EmergencyScreen.emergencySearch ||
+            currentScreen == EmergencyScreen.emergencyBusy) {
           currentScreen = EmergencyScreen.emergencyAssigned;
           _startArrivalSimulation();
         }
         notifyListeners();
       },
       onSearchEnded: () {
-        if(currentScreen == EmergencyScreen.emergencySearch) {
+        if(isCurrent() && currentScreen == EmergencyScreen.emergencySearch) {
           currentScreen = EmergencyScreen.emergencyBusy;
           notifyListeners();
         }
       },
-      onPickedUp: receivePickup,
+      onPickedUp: (call) {
+        if(isCurrent()) {
+          receivePickup(call);
+        }
+      },
       onReconnected: () {
-        _catchUpAfterReconnect();
+        if(isCurrent()) {
+          _catchUpAfterReconnect();
+        }
       },
       onCallerMessage: (message, assignment) {
-        receiveCallerMessage(message, assignment: assignment);
+        if(isCurrent()) {
+          receiveCallerMessage(message, assignment: assignment);
+        }
       },
       onCompleted: (_) {
+        if(!isCurrent()) {
+          return;
+        }
         final current = result;
         if(current != null) {
           result = EmergencyRequestResult(
@@ -3313,19 +4032,46 @@ class EmergencyRequestState extends ChangeNotifier {
 
   Future<void> _catchUpAfterReconnect() async {
     final id = requestId;
-    if(id == null || routeLeg >= 2) {
+    final before = currentScreen;
+    if(id == null || !{
+      EmergencyScreen.emergencySearch,
+      EmergencyScreen.emergencyBusy,
+      EmergencyScreen.emergencyAssigned,
+      EmergencyScreen.emergencyEnRoute,
+      EmergencyScreen.emergencyApproaching,
+      EmergencyScreen.emergencyArrived,
+    }.contains(before)) {
       return;
     }
+    final generation = _sessionGeneration;
 
     try {
       final call = await _emergencyService.loadEmergencyRequest(id);
-      if(requestId != id || routeLeg >= 2) {
+      if(_disposed || generation != _sessionGeneration ||
+          requestId != id || call.requestId != id ||
+          currentScreen != before) {
         return;
       }
-      if(!_hospitalLegStatuses.contains(call.status)) {
+      final current = result;
+      if(current?.updatedAt != null && call.updatedAt != null &&
+          call.updatedAt!.isBefore(current!.updatedAt!)) {
         return;
       }
-      receivePickup(call);
+      if(_hospitalLegStatuses.contains(call.status)) {
+        if(routeLeg < 2) {
+          receivePickup(call);
+        }
+      }
+      else if(_closedCallStatuses.contains(call.status)) {
+        _showSavedEmergency(call);
+        if(call.status == 'CANCELLED') {
+          goTo(EmergencyScreen.home);
+        }
+      }
+      else if((before == EmergencyScreen.emergencySearch ||
+          before == EmergencyScreen.emergencyBusy) && call.assignment != null) {
+        _showSavedEmergency(call);
+      }
     } catch(_) {
     }
   }
@@ -3400,6 +4146,7 @@ class EmergencyRequestState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _arrivalTimer?.cancel();
     _routeTimer?.cancel();
     _offlineTimer?.cancel();

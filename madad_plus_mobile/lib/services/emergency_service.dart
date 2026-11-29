@@ -212,6 +212,7 @@ class EmergencyCall {
     this.additionalDetails,
     this.updatedAt,
     this.callerName,
+    this.assignment,
   });
 
   final String requestId;
@@ -225,6 +226,7 @@ class EmergencyCall {
   final String? hospitalName;
   final String? hospitalAddress;
   final String? assignedDriverId;
+  final AmbulanceAssignment? assignment;
   final double? pickupLatitude;
   final double? pickupLongitude;
   final double? ambulanceLatitude;
@@ -253,6 +255,9 @@ class EmergencyCall {
           ? hospital['address'] as String?
           : json['hospitalAddress'] as String?,
       assignedDriverId: driver is Map ? driver['id'] as String? : null,
+      assignment: ambulance is Map
+          ? AmbulanceAssignment.fromJson(Map<String, dynamic>.from(ambulance))
+          : null,
       pickupLatitude: pickup?.lat,
       pickupLongitude: pickup?.lng,
       ambulanceLatitude: ambulancePoint?.lat,
@@ -456,6 +461,8 @@ class DomesticBooking {
     this.providerLat,
     this.providerLng,
     this.updatedAt,
+    this.userId,
+    this.scheduledAt,
   });
 
   final String requestId;
@@ -463,6 +470,7 @@ class DomesticBooking {
   final String description;
   final String address;
   final String? userName;
+  final String? userId;
   final String? providerName;
   final double? providerRating;
   final double? inspectionFee;
@@ -480,6 +488,7 @@ class DomesticBooking {
   final double? providerLat;
   final double? providerLng;
   final DateTime? updatedAt;
+  final DateTime? scheduledAt;
 
   factory DomesticBooking.fromJson(Map<String, dynamic> json) {
     final user = json['user'];
@@ -491,6 +500,7 @@ class DomesticBooking {
       description: json['description'] as String? ?? '',
       address: json['address'] as String? ?? '',
       userName: user is Map ? user['name'] as String? : null,
+      userId: user is Map ? user['id'] as String? : null,
       providerName: provider is Map ? provider['name'] as String? : null,
       providerId: provider is Map ? provider['id'] as String? : null,
       providerPhone: provider is Map ? provider['phone'] as String? : null,
@@ -513,6 +523,7 @@ class DomesticBooking {
       lat: _coord(json['lat']),
       lng: _coord(json['lng']),
       updatedAt: _time(json['updatedAt']),
+      scheduledAt: _time(json['scheduledAt']),
       components: [
         for(final row in json['components'] as List? ?? const [])
           if(row is Map && row['name'] is String && row['price'] is num)
@@ -861,6 +872,7 @@ class EmergencyService {
     required String address,
     double? lat,
     double? lng,
+    DateTime? scheduledAt,
   }) async {
     final decoded = await _send(
       http.post(
@@ -872,11 +884,24 @@ class EmergencyService {
           'specialisationId': specialisationId,
           'description': description,
           'address': address,
+          if(scheduledAt != null)
+            'scheduledAt': scheduledAt.toUtc().toIso8601String(),
           if(lat != null && lng != null) 'lat': lat,
           if(lat != null && lng != null) 'lng': lng,
         }),
       ),
       'The booking could not be sent.',
+    );
+    return DomesticBooking.fromJson(Map<String, dynamic>.from(decoded as Map));
+  }
+
+  Future<DomesticBooking> loadDomesticRequest(String requestId) async {
+    final decoded = await _send(
+      http.get(
+        Uri.parse('$baseUrl/api/v1/domestic-requests/$requestId'),
+        headers: _headers,
+      ),
+      'The service request could not be loaded.',
     );
     return DomesticBooking.fromJson(Map<String, dynamic>.from(decoded as Map));
   }
