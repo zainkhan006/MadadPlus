@@ -19,12 +19,63 @@ import 'services/emergency_request_state.dart';
 import 'services/emergency_service.dart';
 import 'theme/app_theme.dart';
 
-class EmergencyFlow extends StatelessWidget {
+class EmergencyFlow extends StatefulWidget {
   const EmergencyFlow({super.key});
+
+  @override
+  State<EmergencyFlow> createState() => _EmergencyFlowState();
+}
+
+class _EmergencyFlowState extends State<EmergencyFlow>
+    with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState lifecycle) {
+    if(lifecycle == AppLifecycleState.resumed) {
+      context.read<EmergencyRequestState>().resumeSession();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final state = context.watch<EmergencyRequestState>();
+    final screen = _screenFor(state);
+    if(!Platform.isAndroid || !state.hasSession) {
+      return screen;
+    }
+    return PopScope<void>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if(!didPop) {
+          unawaited(SystemNavigator.pop());
+        }
+      },
+      child: screen,
+    );
+  }
+
+  Widget _screenFor(EmergencyRequestState state) {
+    switch(state.offlineStage) {
+      case OfflineStage.reconnecting:
+        return const _ReconnectingScreen(notice: false);
+      case OfflineStage.notice:
+        return const _ReconnectingScreen(notice: true);
+      case OfflineStage.offline:
+        return const _OfflineScreen();
+      case OfflineStage.none:
+        break;
+    }
 
     switch (state.currentScreen) {
       case EmergencyScreen.splash:
@@ -270,9 +321,10 @@ class _SplashScreen extends StatelessWidget {
               child: _ActionButton(
                 label: 'GET STARTED',
                 onPressed: () {
-                  context.read<EmergencyRequestState>().goTo(
-                    EmergencyScreen.onboarding,
-                  );
+                  final state = context.read<EmergencyRequestState>();
+                  if(!state.sessionLoading) {
+                    state.goTo(EmergencyScreen.onboarding);
+                  }
                 },
               ),
             ),
@@ -2311,6 +2363,346 @@ class _TestTileProvider extends TileProvider {
   }
 }
 
+class _ReconnectingScreen extends StatelessWidget {
+  const _ReconnectingScreen({required this.notice});
+
+  final bool notice;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: AppColors.soft,
+      body: SafeArea(
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const CircularProgressIndicator(color: AppColors.red),
+                    const SizedBox(height: AppSpacing.space4),
+                    Text(
+                      'reconnecting....',
+                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                        color: AppColors.muted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if(notice)
+              Positioned.fill(
+                child: ColoredBox(
+                  color: const Color(0x6617212F),
+                  child: Center(
+                    child: _SoftArrive(
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Container(
+                          margin: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.space6,
+                          ),
+                          padding: const EdgeInsets.all(AppSpacing.space5),
+                          decoration: BoxDecoration(
+                            color: AppColors.surface,
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Text(
+                            'offline, switching to offline mode',
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.labelLarge
+                                ?.copyWith(
+                                  color: AppColors.ink,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _OfflineScreen extends StatefulWidget {
+  const _OfflineScreen();
+
+  @override
+  State<_OfflineScreen> createState() => _OfflineScreenState();
+}
+
+class _OfflineScreenState extends State<_OfflineScreen> {
+  static const _openCenter = LatLng(24.8600, 67.0100);
+  final _mapController = MapController();
+  var _busy = false;
+  String? _message;
+
+  @override
+  void dispose() {
+    _mapController.dispose();
+    super.dispose();
+  }
+
+  void _useHomeLocation() {
+    final state = context.read<EmergencyRequestState>();
+    final latitude = state.homeLatitude;
+    final longitude = state.homeLongitude;
+    if(latitude == null || longitude == null) {
+      setState(() {
+        _message = 'Set a location from the home address first.';
+      });
+      return;
+    }
+    _dropPin(state, latitude, longitude);
+  }
+
+  Future<void> _useDeviceLocation() async {
+    setState(() {
+      _busy = true;
+      _message = null;
+    });
+    try {
+      final state = context.read<EmergencyRequestState>();
+      final place = await state.locateDevice();
+      if(!mounted) {
+        return;
+      }
+      if(place == null) {
+        setState(() {
+          _message = 'Your location could not be read.';
+        });
+        return;
+      }
+      _dropPin(state, place.latitude, place.longitude);
+    } catch (_) {
+      if(!mounted) {
+        return;
+      }
+      setState(() {
+        _message = 'Your location could not be read.';
+      });
+    } finally {
+      if(mounted) {
+        setState(() {
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  void _dropPin(EmergencyRequestState state, double latitude, double longitude) {
+    state.setOfflinePin(latitude, longitude);
+    _mapController.move(LatLng(latitude, longitude), 16);
+    setState(() {
+      _message = null;
+    });
+  }
+
+  Future<void> _call(String phone) async {
+    var opened = false;
+    try {
+      opened = await launchUrl(Uri(scheme: 'tel', path: phone));
+    } catch (_) {
+      opened = false;
+    }
+    if(!opened && mounted) {
+      setState(() {
+        _message = 'The phone app could not be opened.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = context.watch<EmergencyRequestState>();
+    final pin = state.offlinePinLatitude == null || state.offlinePinLongitude == null
+        ? null
+        : LatLng(state.offlinePinLatitude!, state.offlinePinLongitude!);
+    final nearest = state.nearestSavedHospitals();
+
+    return _FlowFrame(
+      emergency: true,
+      title: 'Location',
+      trailing: IconButton(
+        icon: const Icon(Icons.refresh_rounded),
+        tooltip: 'Retry connection',
+        onPressed: state.retryConnection,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Where is the emergency?',
+            style: _largeTitle(context),
+          ),
+          const SizedBox(height: AppSpacing.space4),
+          Container(
+            height: 220,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: AppColors.red, width: 2),
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: FlutterMap(
+                mapController: _mapController,
+                options: MapOptions(
+                  initialCenter: pin ?? _openCenter,
+                  initialZoom: pin == null ? 12 : 16,
+                ),
+                children: [
+                  TileLayer(
+                    urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                    userAgentPackageName: 'com.madadplus.madad_plus_mobile',
+                    tileProvider: Platform.environment['FLUTTER_TEST'] == 'true'
+                        ? _TestTileProvider()
+                        : NetworkTileProvider(),
+                  ),
+                  if(pin != null)
+                    MarkerLayer(
+                      markers: [
+                        Marker(
+                          point: pin,
+                          width: 40,
+                          height: 40,
+                          child: const Icon(
+                            Icons.location_on,
+                            color: AppColors.red,
+                            size: 40,
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: AppSpacing.space4),
+          _PressScale(
+            child: _ActionButton(
+              label: 'Find my location',
+              emergency: true,
+              onPressed: _busy ? null : _useDeviceLocation,
+            ),
+          ),
+          const SizedBox(height: AppSpacing.space3),
+          _PressScale(
+            child: _SecondaryButton(
+              label: 'Use my current location',
+              onPressed: _busy ? null : _useHomeLocation,
+            ),
+          ),
+          if(_message != null) ...[
+            const SizedBox(height: AppSpacing.space4),
+            _ErrorNotice(message: _message!),
+          ],
+          if(pin != null) ...[
+            const SizedBox(height: AppSpacing.space5),
+            if(nearest.isEmpty)
+              Text(
+                'These places are not on this phone yet.',
+                style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                  color: AppColors.muted,
+                ),
+              )
+            else
+              _InsetGroup(
+                children: [
+                  for(final row in nearest)
+                    _HospitalCallRow(
+                      name: row.hospital.name,
+                      km: row.km,
+                      phone: row.hospital.phone,
+                      onCall: _call,
+                    ),
+                ],
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _HospitalCallRow extends StatelessWidget {
+  const _HospitalCallRow({
+    required this.name,
+    required this.km,
+    required this.phone,
+    required this.onCall,
+  });
+
+  final String name;
+  final double km;
+  final String? phone;
+  final void Function(String phone) onCall;
+
+  @override
+  Widget build(BuildContext context) {
+    final number = phone?.trim() ?? '';
+    return Padding(
+      padding: const EdgeInsets.all(AppSpacing.space4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name,
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    color: AppColors.ink,
+                    fontWeight: FontWeight.w600,
+                    height: 1.3,
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.space1),
+                Text(
+                  '${km.toStringAsFixed(2)} km away',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: AppColors.muted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if(number.isNotEmpty) ...[
+            const SizedBox(width: AppSpacing.space3),
+            _PressScale(
+              child: OutlinedButton(
+                onPressed: () {
+                  onCall(number);
+                },
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppColors.blue,
+                  side: const BorderSide(color: AppColors.line),
+                  minimumSize: const Size(44, 44),
+                  shape: const StadiumBorder(),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.call_rounded, size: 18),
+                    const SizedBox(width: AppSpacing.space2),
+                    Text(number),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _EmergencySpeakScreen extends StatefulWidget {
   const _EmergencySpeakScreen();
 
@@ -3255,9 +3647,7 @@ class _ProfileScreen extends StatelessWidget {
           const Spacer(),
           _ActionButton(
             label: 'Sign out',
-            onPressed: () {
-              context.read<EmergencyRequestState>().goTo(EmergencyScreen.login);
-            },
+            onPressed: context.read<EmergencyRequestState>().signOutCaller,
           ),
         ],
       ),
@@ -3588,6 +3978,7 @@ class _TradeDetailScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = context.watch<EmergencyRequestState>();
+    final providers = state.providersForTrade;
     final plumber = state.domesticTrade == 'Plumber';
     final electrician = state.domesticTrade == 'Electrician';
     final carpenter = state.domesticTrade == 'Carpenter';
@@ -3631,20 +4022,31 @@ class _TradeDetailScreen extends StatelessWidget {
                 .toList(),
           ),
           const SizedBox(height: AppSpacing.space4),
-          Row(
+          OverflowBar(
+            alignment: MainAxisAlignment.spaceBetween,
+            overflowAlignment: OverflowBarAlignment.start,
             children: [
               Text(
                 'CHOOSE A PROVIDER',
                 style: Theme.of(context).textTheme.labelSmall,
               ),
-              const Spacer(),
-              if(electrician)
-                _FilterButton(
-                  active: state.electricianFilters.isNotEmpty,
-                  onPressed: () {
-                    _showElectricianFilter(context, state);
-                  },
-                ),
+              Wrap(
+                children: [
+                  _ProviderListButton(
+                    label: 'Sort',
+                    icon: Icons.sort_rounded,
+                    active: state.providerSort != null,
+                    onPressed: () => _showProviderSort(context, state),
+                  ),
+                  if(electrician)
+                    _ProviderListButton(
+                      label: 'Filter',
+                      icon: Icons.tune_rounded,
+                      active: state.electricianFilters.isNotEmpty,
+                      onPressed: () => _showElectricianFilter(context, state),
+                    ),
+                ],
+              ),
             ],
           ),
           const SizedBox(height: AppSpacing.space2),
@@ -3657,16 +4059,19 @@ class _TradeDetailScreen extends StatelessWidget {
           ],
           if(!state.providersLoading &&
               state.providersError == null &&
-              state.providersForTrade.isEmpty)
+              providers.isEmpty)
             Text(
               'No ${state.domesticTrade.toLowerCase()} is listed right now.',
               style: Theme.of(context).textTheme.bodyLarge
                   ?.copyWith(color: AppColors.muted),
             ),
-          for(final provider in state.providersForTrade) ...[
+          for(final provider in providers) ...[
             _ProviderCard(
+              key: ValueKey(provider.id),
               provider: provider,
               job: provider.specialisationName ?? state.domesticTrade,
+              distanceMetres: state.providerDistanceMetres(provider),
+              distanceLoading: state.providerDistanceLoading(provider),
               selected: state.chosenProvider?.id == provider.id,
               onTap: () {
                 state.chooseProvider(provider);
@@ -3684,15 +4089,36 @@ class _TradeDetailScreen extends StatelessWidget {
                     state.goTo(EmergencyScreen.serviceDescription);
                   },
           ),
+          if(providers.any((provider) => state.providerDistanceMetres(provider) != null))
+            Wrap(
+              alignment: WrapAlignment.center,
+              children: [
+                TextButton(
+                  onPressed: () => launchUrl(Uri.https('www.openstreetmap.org', '/copyright')),
+                  child: const Text('© OpenStreetMap contributors'),
+                ),
+                TextButton(
+                  onPressed: () => launchUrl(Uri.https('www.openstreetmap.org')),
+                  child: const Text('Fix the map'),
+                ),
+              ],
+            ),
         ],
       ),
     );
   }
 }
 
-class _FilterButton extends StatelessWidget {
-  const _FilterButton({required this.active, required this.onPressed});
+class _ProviderListButton extends StatelessWidget {
+  const _ProviderListButton({
+    required this.label,
+    required this.icon,
+    required this.active,
+    required this.onPressed,
+  });
 
+  final String label;
+  final IconData icon;
   final bool active;
   final VoidCallback onPressed;
 
@@ -3704,19 +4130,22 @@ class _FilterButton extends StatelessWidget {
         onTap: onPressed,
         borderRadius: BorderRadius.circular(8),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
+          constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: AppSpacing.space2),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.tune_rounded, size: 18, color: color),
+                Icon(icon, size: 18, color: color),
                 const SizedBox(width: AppSpacing.space2),
-                Text(
-                  'Filter',
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                    color: color,
-                    fontWeight: FontWeight.w600,
+                Flexible(
+                  child: Text(
+                    label,
+                    semanticsLabel: active ? '$label applied' : null,
+                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      color: color,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
@@ -3725,6 +4154,87 @@ class _FilterButton extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+Future<void> _showProviderSort(
+  BuildContext context,
+  EmergencyRequestState state,
+) async {
+  var by = state.providerSort?.by;
+  var ascending = state.providerSort?.ascending ?? true;
+  final choice = await showDialog<({ProviderSortBy by, bool ascending})>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (context, setDialogState) => Dialog(
+        backgroundColor: AppColors.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(AppSpacing.space4),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Sort by',
+                      style: Theme.of(context).textTheme.headlineSmall,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: ascending ? 'Ascending' : 'Descending',
+                    icon: Icon(ascending ? Icons.arrow_upward : Icons.arrow_downward),
+                    onPressed: () => setDialogState(() => ascending = !ascending),
+                  ),
+                ],
+              ),
+              RadioGroup<ProviderSortBy>(
+                groupValue: by,
+                onChanged: (value) => setDialogState(() => by = value),
+                child: const Column(
+                  children: [
+                    RadioListTile(
+                      value: ProviderSortBy.rating,
+                      title: Text('Rating'),
+                      activeColor: AppColors.blue,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    RadioListTile(
+                      value: ProviderSortBy.distance,
+                      title: Text('Distance'),
+                      activeColor: AppColors.blue,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: AppSpacing.space3),
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppColors.blue,
+                    foregroundColor: AppColors.surface,
+                    minimumSize: const Size(48, 48),
+                  ),
+                  onPressed: by == null ? null : () {
+                    Navigator.pop(dialogContext, (by: by!, ascending: ascending));
+                  },
+                  child: const Text('Apply'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+  if(choice != null && context.mounted) {
+    await state.applyProviderSort(choice.by, ascending: choice.ascending);
   }
 }
 
@@ -5182,21 +5692,27 @@ class _RequestsScreenState extends State<_RequestsScreen>
     final shown = newestFirst(
       [
         for(final request in state.emergencyRequests)
-          if(request.status == 'COMPLETED' || request.status == 'QUEUED') request,
+          if(request.status == 'COMPLETED' || request.status == 'QUEUED' ||
+              state.canOpenEmergency(request.id, request.status)) request,
       ],
       (request) => request.madeAt,
     );
     return [
       for(final request in shown)
-        _EmergencyRequestCard(
-          title: request.happened?.trim().isNotEmpty == true
-              ? request.happened!.trim()
-              : 'Emergency request',
-          status: request.status,
-          people: request.people,
-          address: request.address ?? '',
-          madeAt: request.madeAt,
-          details: request.details,
+        _requestLink(
+          state.canOpenEmergency(request.id, request.status)
+              ? () => state.openSavedCallerRequest(request.id, emergency: true)
+              : null,
+          _EmergencyRequestCard(
+            title: request.happened?.trim().isNotEmpty == true
+                ? request.happened!.trim()
+                : 'Emergency request',
+            status: request.status,
+            people: request.people,
+            address: request.address ?? '',
+            madeAt: request.madeAt,
+            details: request.details,
+          ),
         ),
     ];
   }
@@ -5205,21 +5721,34 @@ class _RequestsScreenState extends State<_RequestsScreen>
     final shown = newestFirst(
       [
         for(final entry in state.domesticHistory)
-          if(entry.status != 'Ongoing') entry,
+          if(entry.status != 'Ongoing' ||
+              state.canOpenDomestic(entry.id, entry.status)) entry,
       ],
       (entry) => entry.madeAt,
     );
     return [
       for(final entry in shown)
-        _DomesticRequestCard(
-          trade: entry.trade,
-          status: entry.status,
-          issue: entry.issue,
-          address: entry.address,
-          owed: entry.owed,
-          madeAt: entry.madeAt,
+        _requestLink(
+          state.canOpenDomestic(entry.id, entry.status)
+              ? () => state.openSavedCallerRequest(entry.id, emergency: false)
+              : null,
+          _DomesticRequestCard(
+            trade: entry.trade,
+            status: entry.status,
+            issue: entry.issue,
+            address: entry.address,
+            owed: entry.owed,
+            madeAt: entry.madeAt,
+          ),
         ),
     ];
+  }
+
+  Widget _requestLink(VoidCallback? onTap, Widget card) {
+    if(onTap == null) {
+      return card;
+    }
+    return InkWell(onTap: onTap, child: card);
   }
 
   @override
@@ -5248,6 +5777,10 @@ class _RequestsScreenState extends State<_RequestsScreen>
             ),
           ),
           const SizedBox(height: AppSpacing.space4),
+          if(state.openingRequest)
+            const Center(child: CircularProgressIndicator()),
+          if(state.openRequestNotice case final notice?)
+            _ErrorNotice(message: notice),
           AnimatedBuilder(
             animation: swap,
             builder: (context, child) {
@@ -5583,7 +6116,9 @@ class _ProviderDashboardScreenState extends State<_ProviderDashboardScreen> {
     return _FlowFrame(
       title: 'Provider dashboard',
       plainChrome: true,
-      onBack: state.leaveProviderMode,
+      onBack: state.hasSession && Platform.isAndroid
+          ? SystemNavigator.pop
+          : state.leaveProviderMode,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -5832,6 +6367,14 @@ class _ProviderDashboardScreenState extends State<_ProviderDashboardScreen> {
 class _ProviderIncomingScreen extends StatelessWidget {
   const _ProviderIncomingScreen();
 
+  String _scheduledJobLabel(BuildContext context, DateTime scheduledAt) {
+    final local = scheduledAt.toLocal();
+    final localizations = MaterialLocalizations.of(context);
+    final date = localizations.formatMediumDate(local);
+    final time = localizations.formatTimeOfDay(TimeOfDay.fromDateTime(local));
+    return 'Scheduled for $date at $time';
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = context.watch<EmergencyRequestState>();
@@ -5883,6 +6426,22 @@ class _ProviderIncomingScreen extends StatelessWidget {
                         style: textTheme.bodyLarge?.copyWith(
                           color: AppColors.muted,
                           height: 1.4,
+                        ),
+                      ),
+                    ],
+                    if(job.scheduledAt case final scheduledAt?) ...[
+                      const SizedBox(height: AppSpacing.space2),
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Text(
+                          _scheduledJobLabel(context, scheduledAt),
+                          maxLines: 1,
+                          softWrap: false,
+                          style: textTheme.bodyLarge?.copyWith(
+                            color: AppColors.muted,
+                            height: 1.4,
+                          ),
                         ),
                       ),
                     ],
@@ -6838,6 +7397,7 @@ class _FlowFrame extends StatelessWidget {
     this.plainChrome = false,
     this.fill = false,
     this.groundOpacity = 1,
+    this.trailing,
   });
 
   final Widget child;
@@ -6849,6 +7409,7 @@ class _FlowFrame extends StatelessWidget {
   final bool plainChrome;
   final bool fill;
   final double groundOpacity;
+  final Widget? trailing;
 
   TextStyle? titleStyle(BuildContext context) {
     return Theme.of(context).textTheme.labelLarge?.copyWith(
@@ -6932,7 +7493,7 @@ class _FlowFrame extends StatelessWidget {
                                 ),
                               ),
                       ),
-                      const SizedBox(width: 48),
+                      trailing ?? const SizedBox(width: 48),
                     ],
                   ),
                 ),
@@ -7037,14 +7598,19 @@ class _StarRating extends StatelessWidget {
 
 class _ProviderCard extends StatelessWidget {
   const _ProviderCard({
+    super.key,
     required this.provider,
     required this.job,
+    required this.distanceMetres,
+    required this.distanceLoading,
     required this.selected,
     required this.onTap,
   });
 
   final ProviderRow provider;
   final String job;
+  final double? distanceMetres;
+  final bool distanceLoading;
   final bool selected;
   final VoidCallback onTap;
 
@@ -7066,6 +7632,7 @@ class _ProviderCard extends StatelessWidget {
       color: AppColors.muted,
       height: 1.4,
     );
+    final metres = distanceMetres;
 
     return Semantics(
       button: true,
@@ -7116,7 +7683,35 @@ class _ProviderCard extends StatelessWidget {
                             for(final line in addressLines)
                               Text(line, style: detail),
                             const SizedBox(height: AppSpacing.space2),
-                            _StarRating(rating: provider.rating, style: detail),
+                            Row(
+                              children: [
+                                _StarRating(rating: provider.rating, style: detail),
+                                const SizedBox(width: AppSpacing.space2),
+                                Expanded(
+                                  child: distanceLoading
+                                      ? Align(
+                                          alignment: AlignmentDirectional.centerEnd,
+                                          child: calm
+                                              ? const Icon(Icons.hourglass_empty_rounded,
+                                                  size: 16, semanticLabel: 'Loading distance')
+                                              : const SizedBox.square(
+                                                  dimension: 16,
+                                                  child: CircularProgressIndicator(
+                                                    strokeWidth: 2,
+                                                    semanticsLabel: 'Loading distance',
+                                                  ),
+                                                ),
+                                        )
+                                      : Text(
+                                          metres == null
+                                              ? 'Distance unavailable'
+                                              : '${(metres / 1000).toStringAsFixed(2)} km away',
+                                          textAlign: TextAlign.end,
+                                          style: detail,
+                                        ),
+                                ),
+                              ],
+                            ),
                             const SizedBox(height: AppSpacing.space2),
                             Text(
                               'Inspection fee: Rs. ${provider.inspectionFee.toStringAsFixed(0)}',

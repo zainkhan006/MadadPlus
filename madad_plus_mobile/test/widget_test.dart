@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:madad_plus_mobile/emergency_flow.dart';
 import 'package:madad_plus_mobile/main.dart';
 import 'package:madad_plus_mobile/services/emergency_outcome.dart';
@@ -17,6 +20,160 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+  });
+
+  for(final role in [AccountPath.user, AccountPath.driver, AccountPath.provider]) {
+    testWidgets('${role.name} stays signed in on launch until signing out', (tester) async {
+      final first = testSession();
+      await reachSignIn(tester, first.state);
+      switch(role) {
+        case AccountPath.user:
+          await submitCallerName(tester, 'Hal Jordan');
+        case AccountPath.driver:
+          await submitStaffName(tester, 'Sign in as driver', 'Sara Khan');
+        case AccountPath.provider:
+          await submitStaffName(tester, 'Sign in as provider', 'Karachi Plumbers');
+        case AccountPath.signIn:
+          fail('A role is required.');
+      }
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('mobileSession'), isNull);
+      await tapText(tester, 'VERIFY');
+      await pumpAsync(tester);
+      if(role == AccountPath.provider) {
+        first.api.jobs.add(first.api.booking(
+          requestId: 'provider-active',
+          description: 'Leaking pipe',
+          address: 'Clifton Block 5',
+        ));
+        first.state.openJob('provider-active');
+        await first.state.acceptJob();
+        await pumpAsync(tester);
+      }
+      await tester.pumpWidget(const SizedBox());
+      first.state.dispose();
+
+      final next = testSession();
+      next.api.jobs.addAll(first.api.jobs);
+      await tester.pumpWidget(MyApp(requestState: next.state));
+      await pumpAsync(tester);
+      expect(next.state.hasSession, isTrue);
+      switch(role) {
+        case AccountPath.user:
+          expect(find.text('How can we help?'), findsOneWidget);
+          expect(next.state.signedInUserId, 'user-demo');
+          await tapText(tester, 'Profile');
+          await tapText(tester, 'Sign out');
+        case AccountPath.driver:
+          expect(next.state.currentScreen, EmergencyScreen.driverJob);
+          expect(next.state.driverId, 'drv-1');
+          expect(next.state.driverCall?.requestId, 'req-1');
+          next.state.signOutDriver();
+        case AccountPath.provider:
+          expect(find.text('Provider dashboard'), findsOneWidget);
+          expect(next.state.providerProfile?.id, 'prov-1');
+          expect(next.state.activeJob?.requestId, 'provider-active');
+          next.state.signOutProvider();
+        case AccountPath.signIn:
+          fail('A role is required.');
+      }
+      await pumpAsync(tester);
+      expect(next.state.currentScreen, EmergencyScreen.login);
+      expect(prefs.getString('mobileSession'), isNull);
+      await tester.pumpWidget(const SizedBox());
+      next.state.dispose();
+
+      final signedOut = testSession();
+      await tester.pumpWidget(MyApp(requestState: signedOut.state));
+      await pumpAsync(tester);
+      expect(find.text('GET STARTED'), findsOneWidget);
+      expect(signedOut.state.hasSession, isFalse);
+    });
+  }
+
+  testWidgets('returning from the phone home preserves the caller screen', (tester) async {
+    final session = testSession();
+    await reachHome(tester, session.state);
+    await tapText(tester, 'Profile');
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await pumpAsync(tester);
+    expect(session.state.currentScreen, EmergencyScreen.profile);
+    expect(session.state.signedInUserId, 'user-demo');
+  });
+
+  testWidgets('a live ambulance request resumes and can be reopened after launch', (tester) async {
+    final first = await reachAmbulanceRequest(tester);
+    first.api.scriptedEmergencyResult = const EmergencyRequestResult(
+      requestId: 'existing-ambulance',
+      status: 'QUEUED',
+      assignedAmbulance: null,
+      consideredNearest: null,
+      searching: true,
+    );
+    await tapText(tester, 'REQUEST NOW');
+    await pumpAsync(tester);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await pumpAsync(tester);
+    expect(first.state.currentScreen, EmergencyScreen.emergencySearch);
+    expect(first.state.requestId, 'existing-ambulance');
+    expect(first.api.emergencyPosts, 1);
+    await tester.pumpWidget(const SizedBox());
+    first.state.dispose();
+
+    final next = testSession();
+    next.api.savedCall = const EmergencyCall(
+      requestId: 'existing-ambulance',
+      status: 'QUEUED',
+      pickupAddress: 'Clifton Block 5',
+      emergencyDescription: 'Accident',
+      peopleCount: 2,
+      callerPhone: '+92 300 0000001',
+      hospitalName: null,
+      hospitalAddress: null,
+      assignedDriverId: null,
+    );
+    await tester.pumpWidget(MyApp(requestState: next.state));
+    await pumpAsync(tester);
+    expect(find.text('How can we help?'), findsOneWidget);
+    await tapText(tester, 'Requests');
+    await tapText(tester, 'Accident');
+    await pumpAsync(tester);
+    expect(next.state.requestId, 'existing-ambulance');
+    expect(next.socket.joinedEmergencyId, 'existing-ambulance');
+    expect(next.api.emergencyPosts, 0);
+  });
+
+  testWidgets('a live service request resumes and can be reopened after launch', (tester) async {
+    final first = testSession();
+    await reachHome(tester, first.state);
+    first.state.chooseProvider(first.api.providers.first);
+    await first.state.confirmDomestic();
+    await pumpAsync(tester);
+    expect(first.state.currentScreen, EmergencyScreen.domesticJob);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await pumpAsync(tester);
+    expect(first.state.currentScreen, EmergencyScreen.domesticJob);
+    expect(first.api.domesticPosts, 1);
+    await tester.pumpWidget(const SizedBox());
+    first.state.dispose();
+
+    final next = testSession();
+    next.api.jobs.addAll(first.api.jobs);
+    await tester.pumpWidget(MyApp(requestState: next.state));
+    await pumpAsync(tester);
+    expect(find.text('How can we help?'), findsOneWidget);
+    await tapText(tester, 'Requests');
+    await tapText(tester, 'Domestic');
+    await tester.pumpAndSettle();
+    await tapText(tester, 'Plumber');
+    await pumpAsync(tester);
+    expect(next.state.domesticBooking?.requestId, 'dom-1');
+    expect(next.socket.joinedDomesticId, 'dom-1');
+    expect(next.api.domesticPosts, 0);
+    expect(next.api.cancelCalls, 0);
   });
 
   testWidgets('with no home location, use my current location asks for one', (
@@ -50,6 +207,146 @@ void main() {
       findsOneWidget,
     );
     expect(session.state.pinLatitude, isNull);
+  });
+
+  testWidgets('no wifi and no mobile data waits 30 seconds, then offline mode', (
+    WidgetTester tester,
+  ) async {
+    final radio = StreamController<bool>();
+    addTearDown(radio.close);
+    final session = testSession(radioStream: radio.stream);
+    await reachHome(tester, session.state);
+
+    radio.add(false);
+    await tester.pump();
+    final spinner = tester.getTopLeft(find.byType(CircularProgressIndicator)).dy;
+    final word = tester.getTopLeft(find.text('reconnecting....')).dy;
+    expect(spinner < word, isTrue);
+    expect(find.byTooltip('Retry connection'), findsNothing);
+    expect(find.text('Where is the emergency?'), findsNothing);
+
+    await tester.pump(const Duration(seconds: 30));
+    expect(find.text('offline, switching to offline mode'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    expect(find.text('offline, switching to offline mode'), findsNothing);
+    expect(find.text('Where is the emergency?'), findsOneWidget);
+    expect(find.text('Find my location'), findsOneWidget);
+    expect(find.text('Use my current location'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('Show on map'), findsNothing);
+    expect(find.text('CONTINUE'), findsNothing);
+    expect(find.byTooltip('Retry connection'), findsOneWidget);
+  });
+
+  testWidgets('a link back at 10 seconds restores the screen with no popup', (
+    WidgetTester tester,
+  ) async {
+    final radio = StreamController<bool>();
+    addTearDown(radio.close);
+    final session = testSession(radioStream: radio.stream);
+    await reachHome(tester, session.state);
+    expect(find.text('Karachi, DHA Phase 5'), findsOneWidget);
+
+    radio.add(false);
+    await tester.pump();
+    expect(find.text('reconnecting....'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 10));
+    radio.add(true);
+    await tester.pump();
+    expect(find.text('reconnecting....'), findsNothing);
+    expect(find.text('Karachi, DHA Phase 5'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 25));
+    expect(find.text('offline, switching to offline mode'), findsNothing);
+    expect(find.text('Karachi, DHA Phase 5'), findsOneWidget);
+  });
+
+  testWidgets('offline mode lists saved hospitals nearest first after a pin', (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({
+      'homePlaces:user-demo': jsonEncode([
+        {'address': 'Clifton Block 5', 'latitude': 24.8138, 'longitude': 67.0300},
+      ]),
+      'homeChosen:user-demo': 'Clifton Block 5',
+      'savedHospitals': jsonEncode([
+        {
+          'id': 'h-far',
+          'name': 'South City Hospital',
+          'phone': '021 555 0101',
+          'lat': 24.9000,
+          'lng': 67.1000,
+        },
+        {
+          'id': 'h-near',
+          'name': 'Parklane Hospital',
+          'phone': '021 555 0202',
+          'lat': 24.8146,
+          'lng': 67.0298,
+        },
+      ]),
+    });
+    final radio = StreamController<bool>();
+    addTearDown(radio.close);
+    final session = testSession(radioStream: radio.stream);
+    await reachHome(tester, session.state);
+    await reachOfflineMode(tester, radio);
+
+    expect(find.text('Parklane Hospital'), findsNothing);
+    await tapText(tester, 'Use my current location');
+
+    final near = tester.getTopLeft(find.text('Parklane Hospital')).dy;
+    final far = tester.getTopLeft(find.text('South City Hospital')).dy;
+    expect(near < far, isTrue);
+
+    final distances = find.textContaining('km away');
+    expect(distances, findsNWidgets(2));
+    for(final element in distances.evaluate()) {
+      final line = (element.widget as Text).data!;
+      expect(RegExp(r'^\d+\.\d{2} km away$').hasMatch(line), isTrue);
+    }
+    final nearDistance = tester.getTopLeft(distances.first).dy;
+    expect(near < nearDistance, isTrue);
+    expect(nearDistance < far, isTrue);
+
+    expect(find.text('021 555 0202'), findsOneWidget);
+    expect(find.widgetWithText(OutlinedButton, '021 555 0202'), findsOneWidget);
+    expect(find.widgetWithText(OutlinedButton, '021 555 0101'), findsOneWidget);
+  });
+
+  testWidgets('the retry arrow runs the wait again and a quiet link stays offline', (
+    WidgetTester tester,
+  ) async {
+    final radio = StreamController<bool>();
+    addTearDown(radio.close);
+    final session = testSession(radioStream: radio.stream);
+    await reachHome(tester, session.state);
+    await reachOfflineMode(tester, radio);
+
+    await tester.tap(find.byTooltip('Retry connection'));
+    await tester.pump();
+    expect(find.text('reconnecting....'), findsOneWidget);
+    expect(find.text('Where is the emergency?'), findsNothing);
+
+    await tester.pump(const Duration(seconds: 30));
+    expect(find.text('offline, switching to offline mode'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    expect(find.text('Where is the emergency?'), findsOneWidget);
+
+    radio.add(true);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 40));
+    expect(find.text('Where is the emergency?'), findsOneWidget);
+    expect(find.text('reconnecting....'), findsNothing);
+
+    await tester.tap(find.byTooltip('Retry connection'));
+    await tester.pump();
+    expect(find.text('Where is the emergency?'), findsNothing);
+    expect(find.text('Karachi, DHA Phase 5'), findsOneWidget);
   });
 
   testWidgets('Find my location gives up when no position arrives', (
@@ -110,9 +407,9 @@ void main() {
     WidgetTester tester,
   ) async {
     SharedPreferences.setMockInitialValues({
-      'homePlaces':
+      'homePlaces:user-demo':
           '[{"address":"Clifton Block 5","latitude":24.8138,"longitude":67.03}]',
-      'homeChosen': 'Clifton Block 5',
+      'homeChosen:user-demo': 'Clifton Block 5',
     });
     final session = testSession();
     await reachHome(tester, session.state);
@@ -188,6 +485,9 @@ void main() {
       'domesticHistory:user-ibad':
           '[{"id":"dom-ibad","trade":"Electrician","status":"Completed",'
           '"issue":"Wiring","address":"DHA Phase 5","owed":"Amount owed: Rs. 1800"}]',
+      'homePlaces:user-demo':
+          '[{"address":"Private address","latitude":24.81,"longitude":67.03}]',
+      'homeChosen:user-demo': 'Private address',
     });
     final session = testSession();
     session.api.callers.add(
@@ -199,6 +499,7 @@ void main() {
     );
     await reachHome(tester, session.state);
     await pumpAsync(tester);
+    expect(session.state.homeAddress, 'Private address');
 
     await tapText(tester, 'Requests');
     expect(find.text('Accident'), findsOneWidget);
@@ -213,6 +514,15 @@ void main() {
     expect(find.text('Accident'), findsNothing);
     expect(find.text('DHA Phase 5'), findsOneWidget);
     expect(find.text('Clifton Block 5'), findsNothing);
+    expect(session.state.homeAddress, isNull);
+    await tester.pumpWidget(const SizedBox());
+    session.state.dispose();
+    final next = testSession();
+    await tester.pumpWidget(MyApp(requestState: next.state));
+    await pumpAsync(tester);
+    expect(next.state.signedInUserId, 'user-ibad');
+    expect(next.state.emergencyRequests.single.id, 'req-ibad');
+    expect(next.state.homeAddress, isNull);
   });
 
   testWidgets('customer can reach the ambulance confirmation screen', (
@@ -1281,11 +1591,13 @@ void main() {
     await tester.pump();
     expect(find.text('Saved addresses'), findsOneWidget);
 
-    await tester.tap(find.text('Driver portal'));
+    await tester.pumpWidget(const SizedBox());
+    session.state.dispose();
+    final reopened = testSession(withCall: false);
+    await tester.pumpWidget(MyApp(requestState: reopened.state));
     await pumpAsync(tester);
-
-    expect(find.text('Choose your ambulance'), findsOneWidget);
-    expect(find.text('Profile'), findsNothing);
+    expect(find.text('How can we help?'), findsOneWidget);
+    expect(reopened.state.signedInUserId, 'user-new');
   });
 
   testWidgets('a missing demo user id does not post a domestic booking', (
@@ -1346,9 +1658,9 @@ void main() {
     expect(session.state.domesticPinLatitude, isNull);
 
     SharedPreferences.setMockInitialValues({
-      'homePlaces':
+      'homePlaces:user-demo':
           '[{"address":"Clifton Block 5","latitude":24.8138,"longitude":67.03}]',
-      'homeChosen': 'Clifton Block 5',
+      'homeChosen:user-demo': 'Clifton Block 5',
     });
     final saved = testSession();
     await openProviderLocation(tester, saved.state);
@@ -1455,6 +1767,232 @@ void main() {
     expect(find.text('muzammil ac repairs'), findsOneWidget);
   });
 
+  for(final trade in ['Plumber', 'Electrician', 'Carpenter']) {
+    testWidgets('$trade card shows road distance beside the rating', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(340, 800);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final requests = <Uri>[];
+      final session = testSession(providerDistanceGet: (uri) async {
+        requests.add(uri);
+        return distanceTable([2350.4]);
+      });
+      session.api.providers
+        ..clear()
+        ..add(sortProvider('Road test worker', trade: trade, latitude: 24.88));
+      await reachHome(tester, session.state);
+      await tapText(tester, 'Services');
+      await tapText(tester, trade);
+      expect(find.text('Distance unavailable'), findsOneWidget);
+      expect(requests, isEmpty);
+
+      await session.state.saveHomePlace(
+        address: 'Home pin', latitude: 24.8, longitude: 67.04,
+      );
+      await tester.pumpAndSettle();
+      final rating = find.text('4.4');
+      final distance = find.text('2.35 km away');
+      expect(distance, findsOneWidget);
+      expect(tester.getTopLeft(distance).dx, greaterThan(tester.getTopRight(rating).dx));
+      expect(tester.getCenter(distance).dy, closeTo(tester.getCenter(rating).dy, 1));
+      expect(find.text('Clifton Block 5'), findsOneWidget);
+      expect(find.text('Inspection fee: Rs. 500'), findsOneWidget);
+      expect(requests.single.path, '/table/v1/driving/67.04,24.8;67.03,24.88');
+      expect(requests.single.queryParameters, {
+        'sources': '0', 'destinations': '1', 'annotations': 'distance',
+      });
+
+      await tapText(tester, 'Sort');
+      await tester.pumpAndSettle();
+      expect(find.text('Rating'), findsOneWidget);
+      expect(find.text('Distance'), findsOneWidget);
+      expect(find.byTooltip('Ascending'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('Sort applies both directions, preserves ties and works with Filter', (tester) async {
+    final requests = <Uri>[];
+    final session = testSession(providerDistanceGet: (uri) async {
+      requests.add(uri);
+      return distanceTable([2354, null, 2351, 2354]);
+    });
+    final workers = [
+      sortProvider('Missing pin', trade: 'Electrician', rating: 2),
+      sortProvider('Same distance A', trade: 'Electrician', latitude: 24.87),
+      sortProvider('No road', trade: 'Electrician', latitude: 24.86, rating: 3),
+      sortProvider('Nearest AC', trade: 'AC Technician', latitude: 24.85, rating: 5),
+      sortProvider('Same distance B', trade: 'Electrician', latitude: 24.84),
+    ];
+    session.api.providers
+      ..clear()
+      ..addAll(workers);
+    await reachHome(tester, session.state);
+    await session.state.saveHomePlace(
+      address: 'Home pin', latitude: 24.8, longitude: 67.04,
+    );
+    await tapText(tester, 'Services');
+    await tapText(tester, 'Electrician');
+    await tester.pumpAndSettle();
+
+    List<String?> cardOrder() => tester.widgetList<Text>(find.byWidgetPredicate(
+      (widget) => widget is Text && workers.any((worker) => worker.name == widget.data),
+    )).map((text) => text.data).toList();
+
+    final original = workers.map((worker) => worker.name).toList();
+    expect(cardOrder(), original);
+    expect(find.text('Distance unavailable'), findsNWidgets(2));
+    expect(find.text('2.35 km away'), findsNWidgets(3));
+
+    await tapText(tester, 'Sort');
+    await tester.pumpAndSettle();
+    final apply = find.widgetWithText(FilledButton, 'Apply');
+    expect(tester.widget<FilledButton>(apply).onPressed, isNull);
+    await tapText(tester, 'Distance');
+    await tester.tap(find.byTooltip('Ascending'));
+    await tester.pumpAndSettle();
+    expect(cardOrder(), original);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(cardOrder(), original);
+
+    Future<void> applySort(String label, {required bool ascending}) async {
+      await tapText(tester, 'Sort');
+      await tester.pumpAndSettle();
+      await tapText(tester, label);
+      final otherDirection = find.byTooltip(ascending ? 'Descending' : 'Ascending');
+      if(otherDirection.evaluate().isNotEmpty) {
+        await tester.tap(otherDirection);
+        await tester.pumpAndSettle();
+      }
+      await tapText(tester, 'Apply');
+      await tester.pumpAndSettle();
+    }
+
+    await tapText(tester, 'Same distance A');
+    await applySort('Distance', ascending: true);
+    expect(cardOrder(), ['Nearest AC', 'Same distance A', 'Same distance B', 'Missing pin', 'No road']);
+    expect(session.state.chosenProvider?.name, 'Same distance A');
+    await applySort('Distance', ascending: false);
+    expect(cardOrder(), ['Same distance A', 'Same distance B', 'Nearest AC', 'Missing pin', 'No road']);
+    await applySort('Rating', ascending: true);
+    expect(cardOrder(), ['Missing pin', 'No road', 'Same distance A', 'Same distance B', 'Nearest AC']);
+    await applySort('Rating', ascending: false);
+    expect(cardOrder(), ['Nearest AC', 'Same distance A', 'Same distance B', 'No road', 'Missing pin']);
+
+    await tapText(tester, 'Filter');
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(
+      of: find.byType(Dialog),
+      matching: find.text('Electrician'),
+    ));
+    await tester.pump();
+    await tapText(tester, 'Done');
+    await tester.pumpAndSettle();
+    expect(cardOrder(), ['Same distance A', 'Same distance B', 'No road', 'Missing pin']);
+    expect(requests, hasLength(1));
+    await tapText(tester, 'Book electrician');
+    expect(session.state.currentScreen, EmergencyScreen.serviceDescription);
+  });
+
+  testWidgets('provider sort survives restart and is scoped to the caller', (tester) async {
+    final first = testSession();
+    await reachHome(tester, first.state);
+    await first.state.applyProviderSort(ProviderSortBy.rating, ascending: false);
+    await tester.pumpWidget(const SizedBox());
+    first.state.dispose();
+
+    final next = testSession();
+    next.api.callers.add(const CallerRow(id: 'user-2', name: 'Diana Prince', phone: '03000000002'));
+    for(final trade in ['Plumber', 'Carpenter']) {
+      next.api.providers.addAll([
+        sortProvider('$trade low rating', trade: trade, rating: 2),
+        sortProvider('$trade high rating', trade: trade, rating: 5),
+      ]);
+    }
+    await tester.pumpWidget(MyApp(requestState: next.state));
+    await pumpAsync(tester);
+    await tapText(tester, 'Services');
+    for(final trade in ['Plumber', 'Carpenter']) {
+      await tapText(tester, trade);
+      await tester.pumpAndSettle();
+      expect(next.state.providersForTrade.first.name, '$trade high rating');
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+    }
+    next.state.signOutCaller();
+    await pumpAsync(tester);
+    await submitCallerName(tester, 'Diana Prince');
+    await tapText(tester, 'VERIFY');
+    await tapText(tester, 'Services');
+    await tapText(tester, 'Carpenter');
+    await tester.pumpAndSettle();
+    expect(next.state.providerSort, isNull);
+    expect(next.state.providersForTrade.first.name, 'Carpenter low rating');
+  });
+
+  testWidgets('changing Home discards a road distance that is still pending', (tester) async {
+    final oldResponse = Completer<http.Response>();
+    final requests = <Uri>[];
+    final session = testSession(providerDistanceGet: (uri) {
+      requests.add(uri);
+      return requests.length == 1 ? oldResponse.future : Future.value(distanceTable([4200]));
+    });
+    session.api.providers
+      ..clear()
+      ..add(sortProvider('Road test worker', trade: 'Plumber', latitude: 24.88));
+    await reachHome(tester, session.state);
+    await session.state.saveHomePlace(
+      address: 'First pin', latitude: 24.8, longitude: 67.04,
+    );
+    await tapText(tester, 'Services');
+    await tapText(tester, 'Plumber');
+    expect(requests, hasLength(1));
+    await session.state.selectHomePlace(
+      (address: 'Second pin', latitude: 24.9, longitude: 67.05),
+    );
+    oldResponse.complete(distanceTable([1000]));
+    await pumpAsync(tester);
+    expect(find.text('1.00 km away'), findsNothing);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(requests.last.path, '/table/v1/driving/67.05,24.9;67.03,24.88');
+    expect(requests, hasLength(2));
+    expect(find.text('4.20 km away'), findsOneWidget);
+  });
+
+  testWidgets('a point with no road segment does not hide other road distances', (tester) async {
+    final requests = <Uri>[];
+    final session = testSession(providerDistanceGet: (uri) async {
+      requests.add(uri);
+      if(uri.path.endsWith(';67.03,24.89') || uri.queryParameters['destinations'] == '1;2') {
+        return http.Response('{"code":"NoSegment"}', 400);
+      }
+      return distanceTable([1000]);
+    });
+    session.api.providers
+      ..clear()
+      ..addAll([
+        sortProvider('Road test worker', trade: 'Plumber', latitude: 24.88),
+        sortProvider('Off the road worker', trade: 'Plumber', latitude: 24.89),
+      ]);
+    await reachHome(tester, session.state);
+    await session.state.saveHomePlace(
+      address: 'Home pin', latitude: 24.8, longitude: 67.04,
+    );
+    await tapText(tester, 'Services');
+    await tapText(tester, 'Plumber');
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(requests, hasLength(3));
+    expect(find.text('1.00 km away'), findsOneWidget);
+    expect(find.text('Distance unavailable'), findsOneWidget);
+  });
+
   testWidgets('a user books a plumber and accepts the repair total', (
     WidgetTester tester,
   ) async {
@@ -1503,6 +2041,7 @@ void main() {
     expect(find.textContaining('18 min'), findsNothing);
 
     await tester.pumpWidget(const SizedBox());
+    await (await SharedPreferences.getInstance()).remove('mobileSession');
     final providerSession = EmergencyRequestState(
       emergencyService: session.api,
       socketService: SilentSocketService(relay: session.api),
@@ -1867,6 +2406,161 @@ void main() {
     expect(find.text('What do you need fixed?'), findsOneWidget);
   });
 
+  test('domestic requests send the selected instant as UTC only when scheduled', () async {
+    final selected = DateTime(2026, 11, 30, 15, 30);
+    final sent = <Map<String, dynamic>>[];
+    await http.runWithClient(() async {
+      final service = EmergencyService();
+      Future<DomesticBooking> create({DateTime? scheduledAt}) =>
+          service.createDomesticRequest(
+            userId: 'user-1',
+            providerId: 'prov-1',
+            specialisationId: 'spec-plumber',
+            description: 'Other',
+            address: 'Clifton Block 5',
+            scheduledAt: scheduledAt,
+          );
+      final scheduled = await create(scheduledAt: selected);
+      expect(scheduled.scheduledAt, selected.toUtc());
+      expect(scheduled.scheduledAt?.isUtc, isTrue);
+      expect(sent.first['scheduledAt'], selected.toUtc().toIso8601String());
+
+      final immediate = await create();
+      expect(immediate.scheduledAt, isNull);
+      expect(sent.last.containsKey('scheduledAt'), isFalse);
+    }, () => MockClient((request) async {
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      sent.add(body);
+      return http.Response(jsonEncode({
+        'requestId': 'dom-1',
+        'status': 'PENDING',
+        ...body,
+      }), 201);
+    }));
+  });
+
+  for(final note in [null, 'The floor is wet']) {
+    testWidgets('the provider sees a scheduled request with note: $note', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 800);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      const address = 'Faiz Centre, Tauheed Commercial, Khayaban-e-Tanzeem, Clifton Block 5, Karachi';
+      const label = 'Scheduled for Mon, Nov 30 at 3:30 PM';
+      final caller = testSession();
+      await reachHome(tester, caller.state);
+      caller.state.domesticTrade = 'Carpenter';
+      caller.state.selectDomesticIssue('Other');
+      caller.state.chooseProvider(caller.api.providers.single);
+      caller.state.setDomesticDescription(note ?? '');
+      caller.state.setDomesticPin(
+        latitude: 24.8138,
+        longitude: 67.0300,
+        address: address,
+      );
+      final selected = DateTime(2026, 11, 30, 15, 30);
+      caller.state.scheduleDomestic(selected);
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('mobileSession');
+      final provider = EmergencyRequestState(
+        emergencyService: caller.api,
+        socketService: SilentSocketService(relay: caller.api),
+        demoUserId: 'user-1',
+      );
+      await reachSignIn(tester, provider);
+      await submitStaffName(tester, 'Sign in as provider', 'Karachi Plumbers');
+      await tapText(tester, 'VERIFY');
+      await pumpAsync(tester);
+      await tapText(tester, 'Incoming requests');
+      expect(find.text('No new requests.'), findsOneWidget);
+
+      await caller.state.confirmDomestic();
+      final created = caller.api.jobs.single;
+      expect(created.scheduledAt, selected.toUtc());
+      for(final listener in List.of(caller.api.listeners)) {
+        listener(created, 'domestic.requested');
+      }
+      await pumpAsync(tester);
+
+      void checkCard() {
+        final schedule = find.text(label);
+        expect(schedule, findsOneWidget);
+        expect(tester.widget<Text>(schedule).maxLines, 1);
+        expect(find.text('Other'), findsOneWidget);
+        expect(find.text('Accept'), findsOneWidget);
+        expect(find.text('Decline'), findsOneWidget);
+        final above = find.text(note ?? address);
+        expect(tester.getTopLeft(schedule).dy, greaterThan(tester.getBottomLeft(above).dy));
+        expect(tester.getBottomLeft(schedule).dy,
+          lessThan(tester.getTopLeft(find.text('Accept')).dy));
+        expect(tester.takeException(), isNull);
+      }
+
+      checkCard();
+      await provider.loadProviderJobs();
+      await pumpAsync(tester);
+      checkCard();
+      await tester.pumpWidget(const SizedBox());
+      provider.dispose();
+      caller.state.dispose();
+
+      final reopened = testSession();
+      reopened.api.jobs.add(created);
+      await tester.pumpWidget(MyApp(requestState: reopened.state));
+      await pumpAsync(tester);
+      await tapText(tester, 'Incoming requests');
+      checkCard();
+
+      await tapText(tester, 'Decline');
+      await pumpAsync(tester);
+      expect(find.text(label), findsNothing);
+      expect(find.text('No new requests.'), findsOneWidget);
+    });
+  }
+
+  testWidgets('the provider sees the local visit date after a time zone rollover', (tester) async {
+    final session = testSession();
+    // Pick an offset close to the opposite edge from the test device. The
+    // caller enters Nov 29 or Dec 1 while the provider always sees Nov 30.
+    final workerOffset = DateTime(2026, 11, 30).timeZoneOffset;
+    final workerAhead = workerOffset >= Duration.zero;
+    final workerTime = workerAhead
+        ? DateTime(2026, 11, 30, 0, 30)
+        : DateTime(2026, 11, 30, 23, 30);
+    final callerOffset = workerAhead ? -12 : 14;
+    final callerTime = workerTime.toUtc().add(Duration(hours: callerOffset));
+    expect(callerTime.day, isNot(workerTime.day));
+    final offset = workerAhead ? '-12:00' : '+14:00';
+    final timestamp = callerTime.toIso8601String().replaceFirst('Z', offset);
+    session.api.jobs.addAll([
+      DomesticBooking.fromJson({
+        'requestId': 'scheduled',
+        'status': 'PENDING',
+        'description': 'Other',
+        'address': 'Clifton Block 5',
+        'scheduledAt': timestamp,
+      }),
+      DomesticBooking.fromJson({
+        'requestId': 'older',
+        'status': 'PENDING',
+        'description': 'Pipe leak',
+        'address': 'Clifton Block 2',
+      }),
+    ]);
+    await reachSignIn(tester, session.state);
+    await submitStaffName(tester, 'Sign in as provider', 'Karachi Plumbers');
+    await tapText(tester, 'VERIFY');
+    await pumpAsync(tester);
+    await tapText(tester, 'Incoming requests');
+    final time = workerAhead ? '12:30 AM' : '11:30 PM';
+    expect(find.text('Scheduled for Mon, Nov 30 at $time'), findsOneWidget);
+    expect(find.textContaining('Scheduled for'), findsOneWidget);
+    expect(find.text('Clifton Block 2'), findsOneWidget);
+    expect(find.text('Accept'), findsNWidgets(2));
+    expect(find.text('Decline'), findsNWidgets(2));
+  });
+
   testWidgets('accepting a request opens the usual screens', (
     WidgetTester tester,
   ) async {
@@ -1908,6 +2602,7 @@ void main() {
     expect(find.text('Finding a plumber'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
+    await (await SharedPreferences.getInstance()).remove('mobileSession');
     final provider = EmergencyRequestState(
       emergencyService: session.api,
       socketService: SilentSocketService(relay: session.api),
@@ -2098,6 +2793,7 @@ void main() {
     await pumpAsync(tester);
 
     await tester.pumpWidget(const SizedBox());
+    await (await SharedPreferences.getInstance()).remove('mobileSession');
     final providerSession = EmergencyRequestState(
       emergencyService: session.api,
       socketService: SilentSocketService(relay: session.api),
@@ -2352,6 +3048,8 @@ class SilentSocketService extends EmergencySocketService {
   void Function(EmergencyOutcome outcome)? outcomeListener;
   void Function(EmergencyRequestResult result)? assignedListener;
   void Function()? searchEndedListener;
+  String? joinedEmergencyId;
+  String? joinedDomesticId;
 
   @override
   void connectDriver({
@@ -2403,6 +3101,7 @@ class SilentSocketService extends EmergencySocketService {
     required String requestId,
     required void Function(DomesticBooking booking, [String event]) onBooking,
   }) {
+    joinedDomesticId = requestId;
     relay?.listeners.add(onBooking);
   }
 
@@ -2422,6 +3121,7 @@ class SilentSocketService extends EmergencySocketService {
     void Function()? onDisconnected,
     void Function()? onReconnected,
   }) {
+    joinedEmergencyId = requestId;
     outcomeListener = onOutcome;
     assignedListener = onAssigned;
     searchEndedListener = onSearchEnded;
@@ -2446,6 +3146,7 @@ class FakeEmergencyService extends EmergencyService {
   final jobs = <DomesticBooking>[];
   final listeners = <void Function(DomesticBooking booking, [String event])>[];
   EmergencyRequestResult? scriptedEmergencyResult;
+  EmergencyCall? savedCall;
   Exception? scriptedEmergencyError;
 
   final ambulances = [
@@ -2480,6 +3181,11 @@ class FakeEmergencyService extends EmergencyService {
 
   FakeEmergencyService({this.portalCall});
 
+  @override
+  Future<List<HospitalRow>> listHospitals() async {
+    throw const ApiException('The hospital list could not be loaded.');
+  }
+
   DomesticBooking booking({
     required String requestId,
     required String description,
@@ -2487,6 +3193,8 @@ class FakeEmergencyService extends EmergencyService {
     String status = 'PENDING',
     double? lat,
     double? lng,
+    String? userId,
+    DateTime? scheduledAt,
   }) {
     return DomesticBooking(
       requestId: requestId,
@@ -2494,6 +3202,7 @@ class FakeEmergencyService extends EmergencyService {
       description: description,
       address: address,
       userName: 'Test User',
+      userId: userId,
       providerName: 'Karachi Plumbers',
       providerRating: 4.6,
       inspectionFee: 500,
@@ -2503,6 +3212,7 @@ class FakeEmergencyService extends EmergencyService {
       providerLat: 24.86222,
       providerLng: 67.02968,
       updatedAt: DateTime.utc(2026, 10, 29, 12),
+      scheduledAt: scheduledAt,
     );
   }
 
@@ -2558,6 +3268,14 @@ class FakeEmergencyService extends EmergencyService {
 
   @override
   Future<void> completeEmergencyRequest({required String requestId}) async {}
+
+  @override
+  Future<EmergencyCall> loadEmergencyRequest(String requestId) async {
+    if(savedCall?.requestId == requestId) {
+      return savedCall!;
+    }
+    throw const ApiException('No saved ambulance request in this test.');
+  }
 
   @override
   Future<List<AmbulanceRow>> listAmbulances() async => ambulances;
@@ -2758,14 +3476,17 @@ class FakeEmergencyService extends EmergencyService {
     required String address,
     double? lat,
     double? lng,
+    DateTime? scheduledAt,
   }) async {
     domesticPosts += 1;
     final created = booking(
       requestId: 'dom-$domesticPosts',
+      userId: userId,
       description: description,
       address: address,
       lat: lat,
       lng: lng,
+      scheduledAt: scheduledAt?.toUtc(),
     );
     jobs.add(created);
     return created;
@@ -2775,6 +3496,10 @@ class FakeEmergencyService extends EmergencyService {
   Future<List<DomesticBooking>> listProviderRequests(String providerId) async {
     return List.of(jobs);
   }
+
+  @override
+  Future<DomesticBooking> loadDomesticRequest(String requestId) async =>
+      jobs.firstWhere((job) => job.requestId == requestId);
 
   @override
   Future<DomesticBooking> acceptProviderRequest({
@@ -2924,6 +3649,8 @@ class TestSession {
 TestSession testSession({
   String demoUserId = 'user-1',
   bool withCall = true,
+  Stream<bool>? radioStream,
+  Future<http.Response> Function(Uri)? providerDistanceGet,
 }) {
   final api = FakeEmergencyService(
     portalCall: withCall
@@ -2950,8 +3677,42 @@ TestSession testSession({
       socketService: socket,
       demoUserId: demoUserId,
       positionReader: () async => (lat: 24.8138, lng: 67.0300),
+      radioStream: radioStream,
+      providerDistanceGet: providerDistanceGet ?? (_) async => distanceTable([]),
     ),
   );
+}
+
+ProviderRow sortProvider(
+  String name, {
+  required String trade,
+  double rating = 4.4,
+  double? latitude,
+}) => ProviderRow(
+  id: name,
+  name: name,
+  status: 'ONLINE',
+  rating: rating,
+  inspectionFee: 500,
+  specialisationId: trade,
+  specialisationName: trade,
+  addressLine1: 'Clifton Block 5',
+  latitude: latitude,
+  longitude: latitude == null ? null : 67.03,
+);
+
+http.Response distanceTable(List<num?> distances) =>
+    http.Response(jsonEncode({'code': 'Ok', 'distances': [distances]}), 200);
+
+Future<void> reachOfflineMode(
+  WidgetTester tester,
+  StreamController<bool> radio,
+) async {
+  radio.add(false);
+  await tester.pump();
+  await tester.pump(const Duration(seconds: 30));
+  await tester.pump(const Duration(seconds: 3));
+  await tester.pump();
 }
 
 Future<void> pumpAsync(WidgetTester tester) async {
