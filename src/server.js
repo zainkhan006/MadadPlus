@@ -137,6 +137,7 @@ function domesticRequestPayload(request, components = []) {
     address: request.address,
     lat: coordinate(request.lat),
     lng: coordinate(request.lng),
+    scheduledAt: request.scheduled_at ?? null,
     createdAt: request.created_at,
     updatedAt: request.updated_at,
     specialisation: request.specialisation_id
@@ -203,6 +204,7 @@ async function getDomesticRequest(requestId) {
       "r.status",
       "r.description",
       "r.address",
+      "r.scheduled_at",
       "r.created_at",
       "r.updated_at",
       "r.specialisation_id",
@@ -1803,6 +1805,15 @@ app.patch("/api/v1/providers/:providerId/rating", async (req, res) => {
   }
 });
 
+function validScheduledAt(value) {
+  const isoTimestamp = /^(?!0000)\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:[0-5]\d)$/;
+  if (typeof value !== "string" || !isoTimestamp.test(value) || !Number.isFinite(Date.parse(value))) {
+    return false;
+  }
+  const date = value.slice(0, 10);
+  return new Date(date + "T00:00:00Z").toISOString().slice(0, 10) === date;
+}
+
 app.post("/api/v1/domestic-requests", async (req, res) => {
   const {
     userId,
@@ -1811,7 +1822,8 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
     description,
     address,
     lat,
-    lng
+    lng,
+    scheduledAt
   } = req.body;
 
   if (!userId || !providerId || !specialisationId
@@ -1824,6 +1836,9 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
     if (!validCoordinates(lat, lng)) {
       return res.status(400).json({ error: "lat and lng must both be valid coordinates" });
     }
+  }
+  if (scheduledAt != null && !validScheduledAt(scheduledAt)) {
+    return res.status(400).json({ error: "scheduledAt must be an ISO date and time with a time zone" });
   }
 
   try {
@@ -1847,6 +1862,7 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
           specialisation_id: specialisationId,
           description: String(description).trim(),
           address: String(address).trim(),
+          scheduled_at: scheduledAt == null ? null : new Date(scheduledAt),
           location: validCoordinates(lat, lng) ? point(trx, lat, lng) : null,
           status: "PENDING"
         })
@@ -1892,6 +1908,7 @@ app.get("/api/v1/providers/:providerId/requests", async (req, res) => {
         "r.status",
         "r.description",
         "r.address",
+        "r.scheduled_at",
         "r.created_at",
         "r.updated_at",
         "r.specialisation_id",
