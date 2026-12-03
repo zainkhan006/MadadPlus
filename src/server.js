@@ -137,6 +137,7 @@ function domesticRequestPayload(request, components = []) {
     address: request.address,
     lat: coordinate(request.lat),
     lng: coordinate(request.lng),
+    photoIds: request.photo_ids || [],
     scheduledAt: request.scheduled_at ?? null,
     createdAt: request.created_at,
     updatedAt: request.updated_at,
@@ -204,7 +205,7 @@ async function getDomesticRequest(requestId) {
       "r.status",
       "r.description",
       "r.address",
-      "r.scheduled_at",
+      "r.scheduled_at", "r.photo_ids",
       "r.created_at",
       "r.updated_at",
       "r.specialisation_id",
@@ -1814,6 +1815,9 @@ function validScheduledAt(value) {
   return new Date(date + "T00:00:00Z").toISOString().slice(0, 10) === date;
 }
 
+const { validSelection, installPhotoRoutes, checkSubmission, clearSkipped } = require("./job-photos");
+installPhotoRoutes(app, db);
+
 app.post("/api/v1/domestic-requests", async (req, res) => {
   const {
     userId,
@@ -1823,8 +1827,11 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
     address,
     lat,
     lng,
-    scheduledAt
+    scheduledAt, photoSubmission, photoIds
   } = req.body;
+  if ((photoSubmission !== undefined || photoIds !== undefined) && !validSelection(photoSubmission, photoIds)) {
+    return res.status(400).json({ error: "Invalid photo submission" });
+  }
 
   if (!userId || !providerId || !specialisationId
     || !String(description || "").trim() || !String(address || "").trim()) {
@@ -1855,6 +1862,10 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
         return { statusCode: 409, body: { error: "Provider does not offer this specialisation" } };
       }
 
+      if (photoSubmission) {
+        const prior = await checkSubmission(trx, photoSubmission, photoIds, userId);
+        if (prior) return prior;
+      }
       const [request] = await trx("domestic_requests")
         .insert({
           user_id: userId,
@@ -1862,6 +1873,7 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
           specialisation_id: specialisationId,
           description: String(description).trim(),
           address: String(address).trim(),
+          ...(photoSubmission ? { photo_submission: photoSubmission, photo_ids: JSON.stringify(photoIds) } : {}),
           scheduled_at: scheduledAt == null ? null : new Date(scheduledAt),
           location: validCoordinates(lat, lng) ? point(trx, lat, lng) : null,
           status: "PENDING"
@@ -1871,12 +1883,16 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
       return { statusCode: 201, requestId: request.id };
     });
 
-    if (created.statusCode !== 201) {
+    if (!created.requestId) {
       return res.status(created.statusCode).json(created.body);
     }
     const payload = await getDomesticRequest(created.requestId);
-    emitDomesticRequest(payload, "domestic.requested");
-    res.status(201).json(payload);
+    if (photoSubmission) {
+      clearSkipped(db, photoSubmission, payload.photoIds).catch(() =>
+        console.error("Unable to clean skipped job photos"));
+    }
+    if (created.statusCode === 201) emitDomesticRequest(payload, "domestic.requested");
+    res.status(created.statusCode).json(payload);
   } catch (error) {
     // #region agent log
     fetch('http://127.0.0.1:7305/ingest/3123ab15-a865-40c1-9544-a2717b4e7d1d',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'d93d70'},body:JSON.stringify({sessionId:'d93d70',hypothesisId:'B',location:'server.js:create',message:'create domestic failed',data:{code:error.code||null,detail:String(error.message||'').slice(0,180)},timestamp:Date.now()})}).catch(()=>{});
@@ -1908,7 +1924,7 @@ app.get("/api/v1/providers/:providerId/requests", async (req, res) => {
         "r.status",
         "r.description",
         "r.address",
-        "r.scheduled_at",
+        "r.scheduled_at", "r.photo_ids",
         "r.created_at",
         "r.updated_at",
         "r.specialisation_id",
