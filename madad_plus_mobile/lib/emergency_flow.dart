@@ -18,6 +18,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'services/emergency_request_state.dart';
 import 'services/emergency_service.dart';
 import 'theme/app_theme.dart';
+import 'job_photo_widgets.dart';
 
 class EmergencyFlow extends StatefulWidget {
   const EmergencyFlow({super.key});
@@ -1858,6 +1859,7 @@ class _HomeScreen extends StatelessWidget {
           _PressScale(
             child: _ChoiceCard(
               quiet: true,
+              homeStyle: true,
               emphasis: true,
               icon: Icons.emergency_rounded,
               title: 'Emergency help',
@@ -1872,6 +1874,7 @@ class _HomeScreen extends StatelessWidget {
           _PressScale(
             child: _ChoiceCard(
               quiet: true,
+              homeStyle: true,
               icon: Icons.search,
               title: 'Find a service provider',
               subtitle:
@@ -4372,14 +4375,8 @@ class _ServiceDescriptionScreen extends StatelessWidget {
             ),
           ),
           const SizedBox(height: AppSpacing.space3),
-          _SecondaryButton(
-            label: 'Add photo',
-            onPressed: state.attachDomesticPhoto,
-          ),
-          if(state.domesticPhotoAttached) ...[
-            const SizedBox(height: AppSpacing.space2),
-            Text('Photo attached.', style: Theme.of(context).textTheme.bodyLarge),
-          ],
+          JobPhotoEditor(state: state, addButton: (action) =>
+            _SecondaryButton(label: 'Add photo', onPressed: action)),
           const SizedBox(height: AppSpacing.space5),
           _ActionButton(
             label: 'Continue',
@@ -4756,7 +4753,7 @@ class _ServiceConfirmScreen extends StatelessWidget {
           _InfoCard(
             title: state.domesticTrade,
             subtitle:
-                '${state.domesticIssue}\n${state.domesticAddress.trim()}\n${_scheduleLabel(context, state.domesticScheduledAt)}',
+                '${state.domesticIssue}\n${state.domesticAddress.trim()}\n${_scheduleLabel(context, state.domesticScheduledAt)}${state.domesticDescription.trim().isEmpty ? '' : '\n${state.domesticDescription.trim()}'}',
             icon: Icons.handyman_rounded,
           ),
           if(state.chosenProvider != null) ...[
@@ -4772,6 +4769,8 @@ class _ServiceConfirmScreen extends StatelessWidget {
               icon: Icons.person_rounded,
             ),
           ],
+          if(state.draftPhotos.isNotEmpty)
+            JobPhotoList.draft(state.draftPhotos),
           const SizedBox(height: AppSpacing.space4),
           Text(
             'Inspection fee: ${state.inspectionFeeText}. Repair cost is set after the visit.',
@@ -4789,14 +4788,27 @@ class _ServiceConfirmScreen extends StatelessWidget {
               Expanded(
                 child: _SecondaryButton(
                   label: 'Cancel',
-                  onPressed: state.cancelDomestic,
+                  onPressed: state.domesticSending && state.photoSubmission != null
+                      ? null : state.cancelDomestic,
                 ),
               ),
               const SizedBox(width: AppSpacing.space3),
               Expanded(
                 child: _ActionButton(
                   label: 'Confirm',
-                  onPressed: state.domesticSending ? null : state.confirmDomestic,
+                  onPressed: state.domesticSending ? null : () => state.confirmDomestic(
+                    retryPhoto: (number) async {
+                      if (!context.mounted) return null;
+                      return showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+                        title: const Text('Photo upload failed'),
+                        content: Text('Photo $number couldn’t upload.'),
+                        actions: [
+                          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Continue without this photo')),
+                          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Retry')),
+                        ],
+                      ));
+                    },
+                  ),
                 ),
               ),
             ],
@@ -5739,6 +5751,8 @@ class _RequestsScreenState extends State<_RequestsScreen>
             address: entry.address,
             owed: entry.owed,
             madeAt: entry.madeAt,
+            photos: state.historyPhotos[entry.id]?.isNotEmpty == true
+                ? JobPhotoList.booking(entry.id, state.historyPhotos[entry.id]!) : null,
           ),
         ),
     ];
@@ -6445,6 +6459,7 @@ class _ProviderIncomingScreen extends StatelessWidget {
                         ),
                       ),
                     ],
+                    if (job.photoIds.isNotEmpty) JobPhotoList.booking(job.requestId, job.photoIds),
                     const SizedBox(height: AppSpacing.space4),
                     Row(
                       children: [
@@ -7762,6 +7777,7 @@ class _ChoiceCard extends StatelessWidget {
     this.note,
     this.quiet = false,
     this.emphasis = false,
+    this.homeStyle = false,
   });
 
   final IconData icon;
@@ -7772,6 +7788,7 @@ class _ChoiceCard extends StatelessWidget {
   final VoidCallback onTap;
   final bool quiet;
   final bool emphasis;
+  final bool homeStyle;
 
   @override
   Widget build(BuildContext context) {
@@ -7797,7 +7814,9 @@ class _ChoiceCard extends StatelessWidget {
                   height: 44,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: color.withValues(alpha: emphasis ? 0.2 : 0.12),
+                    color: color.withValues(
+                      alpha: homeStyle ? 0.08 : (emphasis ? 0.2 : 0.12),
+                    ),
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Icon(icon, color: color, size: 24),
@@ -7814,6 +7833,7 @@ class _ChoiceCard extends StatelessWidget {
                       title,
                       style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                         letterSpacing: quiet ? -0.3 : 0,
+                        fontWeight: homeStyle ? FontWeight.w600 : null,
                       ),
                     ),
                     if(note != null && note!.isNotEmpty)
@@ -7844,7 +7864,13 @@ class _ChoiceCard extends StatelessWidget {
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: radius,
-        boxShadow: const [
+        boxShadow: homeStyle ? const [
+          BoxShadow(
+            color: Color(0x0817212F),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ] : const [
           BoxShadow(
             color: Color(0x1417212F),
             blurRadius: 18,
@@ -8038,6 +8064,7 @@ class _DomesticRequestCard extends StatelessWidget {
     required this.issue,
     required this.address,
     required this.owed,
+    this.photos,
     this.madeAt,
   });
 
@@ -8046,6 +8073,7 @@ class _DomesticRequestCard extends StatelessWidget {
   final String issue;
   final String address;
   final String owed;
+  final Widget? photos;
   final DateTime? madeAt;
 
   @override
@@ -8204,6 +8232,7 @@ class _DomesticRequestCard extends StatelessWidget {
                       const SizedBox(height: AppSpacing.space1),
                       Text(fact.$2, style: valueStyle),
                     ],
+                    ?photos,
                   ],
                 ),
               ),

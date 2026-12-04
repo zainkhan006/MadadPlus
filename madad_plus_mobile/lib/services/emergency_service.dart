@@ -463,6 +463,7 @@ class DomesticBooking {
     this.updatedAt,
     this.userId,
     this.scheduledAt,
+    this.photoIds = const [],
   });
 
   final String requestId;
@@ -489,6 +490,7 @@ class DomesticBooking {
   final double? providerLng;
   final DateTime? updatedAt;
   final DateTime? scheduledAt;
+  final List<String> photoIds;
 
   factory DomesticBooking.fromJson(Map<String, dynamic> json) {
     final user = json['user'];
@@ -524,6 +526,7 @@ class DomesticBooking {
       lng: _coord(json['lng']),
       updatedAt: _time(json['updatedAt']),
       scheduledAt: _time(json['scheduledAt']),
+      photoIds: (json['photoIds'] as List? ?? const []).whereType<String>().toList(),
       components: [
         for(final row in json['components'] as List? ?? const [])
           if(row is Map && row['name'] is String && row['price'] is num)
@@ -873,6 +876,8 @@ class EmergencyService {
     double? lat,
     double? lng,
     DateTime? scheduledAt,
+    String? photoSubmission,
+    List<String> photoIds = const [],
   }) async {
     final decoded = await _send(
       http.post(
@@ -884,6 +889,7 @@ class EmergencyService {
           'specialisationId': specialisationId,
           'description': description,
           'address': address,
+          if (photoSubmission != null) ...{'photoSubmission': photoSubmission, 'photoIds': photoIds},
           if(scheduledAt != null)
             'scheduledAt': scheduledAt.toUtc().toIso8601String(),
           if(lat != null && lng != null) 'lat': lat,

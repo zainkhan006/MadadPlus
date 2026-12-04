@@ -12,6 +12,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'emergency_outcome.dart';
 import 'emergency_service.dart';
+import 'job_photos.dart';
+import 'package:image_picker/image_picker.dart';
 import 'emergency_socket_service.dart';
 import 'provider_notifier.dart';
 
@@ -123,6 +125,7 @@ class EmergencyRequestState extends ChangeNotifier {
   static const offlineNoticeTime = Duration(seconds: 3);
 
   EmergencyRequestState({
+    JobPhotos? jobPhotos,
     EmergencyService? emergencyService,
     EmergencySocketService? socketService,
     ProviderNotifier? providerNotifier,
@@ -130,7 +133,8 @@ class EmergencyRequestState extends ChangeNotifier {
     Future<({double lat, double lng})?> Function()? positionReader,
     Future<http.Response> Function(Uri)? providerDistanceGet,
     Stream<bool>? radioStream,
-  }) : _emergencyService = emergencyService ?? EmergencyService(),
+  }) : jobPhotos = jobPhotos ?? JobPhotos(),
+       _emergencyService = emergencyService ?? EmergencyService(),
        _emergencySocketService = socketService ?? EmergencySocketService(),
        _providerNotifier = providerNotifier,
        _positionReader = positionReader ?? _readPhonePosition,
@@ -192,7 +196,14 @@ class EmergencyRequestState extends ChangeNotifier {
   String domesticIssue = 'Pipe leak';
   Set<String> electricianFilters = {};
   String domesticSpecificIssue = 'Water leak';
-  bool domesticPhotoAttached = false;
+  final JobPhotos jobPhotos;
+  SharedPreferences? _photoPrefs;
+  final draftPhotos = <DraftPhoto>[];
+  final historyPhotos = <String, List<String>>{};
+  String? photoSubmission;
+  ImageSource? pendingPhotoSource;
+  String? pendingPhotoPath;
+  String get _draftKey => 'jobPhotoDraft:$callerUserId:$domesticTrade';
   String domesticDescription = '';
   String domesticAddress = '';
   double? domesticPinLatitude;
@@ -679,7 +690,8 @@ class EmergencyRequestState extends ChangeNotifier {
     domesticPinLatitude = null;
     domesticPinLongitude = null;
     domesticScheduledAt = null;
-    domesticPhotoAttached = false;
+    _resetPhotoMemory();
+    historyPhotos.clear();
     domesticSending = false;
     settledCostRequestId = null;
     costWaiting = false;
@@ -1166,8 +1178,9 @@ class EmergencyRequestState extends ChangeNotifier {
     domesticIssue = trade == 'Plumber' ? 'Pipe leak' : 'Other';
     electricianFilters = {};
     domesticSpecificIssue = 'Water leak';
-    domesticPhotoAttached = false;
+    _resetPhotoMemory();
     chosenProvider = null;
+    _restorePhotoDraft();
     loadProviders();
     goTo(EmergencyScreen.tradeDetail);
   }
@@ -1393,11 +1406,13 @@ class EmergencyRequestState extends ChangeNotifier {
 
   void chooseProvider(ProviderRow provider) {
     chosenProvider = provider;
+    unawaited(savePhotoDraft());
     notifyListeners();
   }
 
   void setDomesticDescription(String value) {
     domesticDescription = value;
+    unawaited(savePhotoDraft());
   }
 
   void setDomesticPin({
@@ -1408,6 +1423,7 @@ class EmergencyRequestState extends ChangeNotifier {
     domesticPinLatitude = latitude;
     domesticPinLongitude = longitude;
     domesticAddress = address;
+    unawaited(savePhotoDraft());
     notifyListeners();
   }
 
@@ -1433,6 +1449,7 @@ class EmergencyRequestState extends ChangeNotifier {
 
   void selectDomesticIssue(String issue) {
     domesticIssue = issue;
+    unawaited(savePhotoDraft());
     notifyListeners();
   }
 
@@ -1449,20 +1466,105 @@ class EmergencyRequestState extends ChangeNotifier {
 
   void selectSpecificIssue(String issue) {
     domesticSpecificIssue = issue;
+    unawaited(savePhotoDraft());
     notifyListeners();
   }
 
-  void attachDomesticPhoto() {
-    domesticPhotoAttached = true;
+  void _resetPhotoMemory() {
+    draftPhotos.clear();
+    photoSubmission = null;
+    pendingPhotoSource = null;
+    pendingPhotoPath = null;
+  }
+
+  void _restorePhotoDraft() {
+    final raw = _photoPrefs?.getString(_draftKey);
+    if (raw == null || callerUserId.isEmpty) return;
+    final data = jsonDecode(raw) as Map;
+    photoSubmission = data['submission'];
+    draftPhotos.addAll((data['photos'] as List).cast<Map>().map(DraftPhoto.fromJson));
+    pendingPhotoPath = data['preview'];
+    if (data['source'] != null) pendingPhotoSource = ImageSource.values.byName(data['source']);
+    domesticIssue = data['issue'];
+    domesticSpecificIssue = data['specific'];
+    domesticDescription = data['description'];
+    domesticAddress = data['address'];
+    domesticPinLatitude = data['lat'];
+    domesticPinLongitude = data['lng'];
+    domesticScheduledAt = DateTime.tryParse(data['schedule'] ?? '');
+    if (data['provider'] != null) chosenProvider = ProviderRow.fromJson(Map<String,dynamic>.from(data['provider']));
+  }
+
+  Future<void> savePhotoDraft() async {
+    if (photoSubmission == null || callerUserId.isEmpty) return;
+    final key = _draftKey;
+    final provider = chosenProvider;
+    final snapshot = jsonEncode({
+      'submission': photoSubmission, 'photos': draftPhotos.map((p) => p.toJson()).toList(),
+      'source': pendingPhotoSource?.name, 'preview': pendingPhotoPath,
+      'description': domesticDescription, 'issue': domesticIssue, 'specific': domesticSpecificIssue,
+      'address': domesticAddress, 'lat': domesticPinLatitude, 'lng': domesticPinLongitude,
+      'schedule': domesticScheduledAt?.toIso8601String(),
+      if (provider != null) 'provider': {
+        'id':provider.id, 'name':provider.name, 'status':provider.status, 'rating': provider.rating,
+        'inspectionFee':provider.inspectionFee, 'specialisationId':provider.specialisationId,
+        'specialisationName':provider.specialisationName, 'lat':provider.latitude, 'lng':provider.longitude,
+        'addressLine1':provider.addressLine1, 'addressLine2':provider.addressLine2, 'phone':provider.phone,
+      },
+    });
+    final prefs = _photoPrefs ??= await SharedPreferences.getInstance();
+    await prefs.setString(key, snapshot);
+  }
+
+  Future<void> beginPhoto(ImageSource source) async {
+    photoSubmission ??= newPhotoId();
+    pendingPhotoSource = source;
+    pendingPhotoPath = null;
+    await savePhotoDraft();
+  }
+
+  Future<void> finishPreview() async {
+    if (draftPhotos.isEmpty && !domesticSending) {
+      final key = _draftKey;
+      _resetPhotoMemory();
+      await _photoPrefs?.remove(key);
+      return;
+    }
+    pendingPhotoSource = null;
+    pendingPhotoPath = null;
+    await savePhotoDraft();
+  }
+
+  Future<void> confirmPhoto(XFile file) async {
+    final submission = photoSubmission!;
+    final photo = await jobPhotos.keep(file, submission);
+    if (photoSubmission != submission) {
+      await jobPhotos.discard(photo);
+      return;
+    }
+    draftPhotos.add(photo);
+    await finishPreview();
     notifyListeners();
+  }
+
+  Future<void> removePhoto(DraftPhoto photo) async {
+    draftPhotos.remove(photo);
+    if (draftPhotos.isEmpty && !domesticSending) {
+      await finishPreview();
+    } else {
+      await savePhotoDraft();
+    }
+    notifyListeners();
+    await jobPhotos.discard(photo);
   }
 
   void scheduleDomestic(DateTime? scheduledAt) {
     domesticScheduledAt = scheduledAt;
+    unawaited(savePhotoDraft());
     notifyListeners();
   }
 
-  Future<void> confirmDomestic() async {
+  Future<void> confirmDomestic({Future<bool?> Function(int number)? retryPhoto}) async {
     if(domesticSending) {
       return;
     }
@@ -1485,7 +1587,29 @@ class EmergencyRequestState extends ChangeNotifier {
     domesticNotice = null;
     notifyListeners();
 
+    final submission = photoSubmission;
+    final generation = _sessionGeneration;
+    bool stillHere() => !_disposed && generation == _sessionGeneration && submission == photoSubmission;
     try {
+      final photos = List.of(draftPhotos);
+      for (final (index, photo) in photos.indexed) {
+        while (!photo.uploaded) {
+          try {
+            await jobPhotos.upload(submission!, photo);
+          } catch (_) {
+            if (!stillHere()) return;
+            final retry = await retryPhoto?.call(index + 1);
+            if (!stillHere() || retry == null) return;
+            if (retry) continue;
+            await removePhoto(photo);
+            break;
+          }
+          if (!stillHere()) return;
+          photo.uploaded = true;
+          await savePhotoDraft();
+        }
+      }
+      if (!stillHere()) return;
       final booking = await _emergencyService.createDomesticRequest(
         userId: userId,
         providerId: provider.id,
@@ -1495,7 +1619,11 @@ class EmergencyRequestState extends ChangeNotifier {
         lat: domesticPinLatitude,
         lng: domesticPinLongitude,
         scheduledAt: domesticScheduledAt,
+        photoSubmission: submission,
+        photoIds: draftPhotos.map((p) => p.id).toList(),
       );
+      if (!stillHere()) return;
+      historyPhotos[booking.requestId] = booking.photoIds;
       domesticBooking = booking;
       final existing = domesticHistory.indexWhere(
         (item) => item.id.isNotEmpty && item.id == booking.requestId,
@@ -1517,19 +1645,31 @@ class EmergencyRequestState extends ChangeNotifier {
       else {
         domesticHistory.add(ongoing);
       }
-      saveDomesticHistory();
+      await saveDomesticHistory();
+      if (!stillHere()) return;
+      if (submission != null) {
+        final files = List.of(draftPhotos);
+        await _photoPrefs?.remove(_draftKey);
+        if (!stillHere()) return;
+        _resetPhotoMemory();
+        for (final file in files) {
+          unawaited(jobPhotos.discard(file).catchError((Object _) {}));
+        }
+      }
       domesticJob = DomesticJob.searching;
       _connectDomestic(booking.requestId);
       currentScreen = EmergencyScreen.domesticJob;
     } on ApiException catch (error) {
-      domesticNotice = error.message;
+      if (stillHere()) domesticNotice = error.message;
     } on TimeoutException {
-      domesticNotice = 'The server did not answer in time. Try again.';
+      if (stillHere()) domesticNotice = 'The server did not answer in time. Try again.';
     } catch (_) {
-      domesticNotice = 'The booking could not be sent. Try again.';
+      if (stillHere()) domesticNotice = 'The booking could not be sent. Try again.';
     } finally {
-      domesticSending = false;
-      notifyListeners();
+      if (!_disposed && generation == _sessionGeneration) {
+        domesticSending = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -1879,6 +2019,16 @@ class EmergencyRequestState extends ChangeNotifier {
   }
 
   void cancelDomestic() {
+    if (photoSubmission != null) {
+      if (domesticSending) return;
+      final key = _draftKey;
+      final files = List.of(draftPhotos);
+      _resetPhotoMemory();
+      unawaited(_photoPrefs?.remove(key));
+      for (final photo in files) {
+        unawaited(jobPhotos.discard(photo).catchError((Object _) {}));
+      }
+    }
     final booking = domesticBooking;
     if(booking != null && booking.status == 'PENDING') {
       _cancelPendingBooking(booking.requestId);
@@ -3541,12 +3691,14 @@ class EmergencyRequestState extends ChangeNotifier {
     emergencyRequests.clear();
     domesticHistory.clear();
     _readEmergencyHistory(prefs, next);
+    historyPhotos.clear();
     _readDomesticHistory(prefs, next);
     notifyListeners();
   }
 
   Future<void> loadRequestHistory() async {
     final prefs = await SharedPreferences.getInstance();
+    _photoPrefs = prefs;
     // final rawEmergency = prefs.getString(_emergencyRequestsKey);
     // final decodedEmergency = rawEmergency == null ? null : jsonDecode(rawEmergency);
     // if(decodedEmergency is List) {
@@ -3617,6 +3769,11 @@ class EmergencyRequestState extends ChangeNotifier {
         if(_domesticHistoryEntry(item) case final entry?) entry,
     ];
     domesticHistory.insertAll(0, stored);
+    for (final item in decodedDomestic.whereType<Map>()) {
+      if (item['id'] is String && item['photoIds'] is List) {
+        historyPhotos[item['id']] = (item['photoIds'] as List).whereType<String>().toList();
+      }
+    }
   }
 
   String _encodeEmergencyHistory() => jsonEncode([
@@ -3641,6 +3798,7 @@ class EmergencyRequestState extends ChangeNotifier {
             'issue': entry.issue,
             'address': entry.address,
             'owed': entry.owed,
+            if (historyPhotos[entry.id]?.isNotEmpty == true) 'photoIds': historyPhotos[entry.id],
             'madeAt': entry.madeAt?.toIso8601String(),
           },
       ]);
