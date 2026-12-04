@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:madad_plus_mobile/emergency_flow.dart';
 import 'package:madad_plus_mobile/main.dart';
 import 'package:madad_plus_mobile/services/emergency_outcome.dart';
+import 'package:madad_plus_mobile/services/job_photos.dart';
 import 'package:madad_plus_mobile/services/emergency_request_state.dart';
 import 'package:madad_plus_mobile/services/emergency_service.dart';
 import 'package:madad_plus_mobile/services/emergency_socket_service.dart';
@@ -3195,8 +3196,10 @@ class FakeEmergencyService extends EmergencyService {
     double? lng,
     String? userId,
     DateTime? scheduledAt,
+    List<String> photoIds = const [],
   }) {
     return DomesticBooking(
+      photoIds: photoIds,
       requestId: requestId,
       status: status,
       description: description,
@@ -3477,6 +3480,8 @@ class FakeEmergencyService extends EmergencyService {
     double? lat,
     double? lng,
     DateTime? scheduledAt,
+    String? photoSubmission,
+    List<String> photoIds = const [],
   }) async {
     domesticPosts += 1;
     final created = booking(
@@ -3487,6 +3492,7 @@ class FakeEmergencyService extends EmergencyService {
       lat: lat,
       lng: lng,
       scheduledAt: scheduledAt?.toUtc(),
+      photoIds: photoIds,
     );
     jobs.add(created);
     return created;
@@ -3647,6 +3653,7 @@ class TestSession {
 }
 
 TestSession testSession({
+  JobPhotos? jobPhotos,
   String demoUserId = 'user-1',
   bool withCall = true,
   Stream<bool>? radioStream,
@@ -3673,6 +3680,7 @@ TestSession testSession({
     api: api,
     socket: socket,
     state: EmergencyRequestState(
+      jobPhotos: jobPhotos,
       emergencyService: api,
       socketService: socket,
       demoUserId: demoUserId,
