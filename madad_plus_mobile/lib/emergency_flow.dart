@@ -5242,13 +5242,15 @@ class _CostReviewScreen extends StatefulWidget {
 }
 
 class _CostReviewScreenState extends State<_CostReviewScreen> {
-  final components = List.generate(3, (_) => TextEditingController());
-  final prices = List.generate(3, (_) => TextEditingController());
+  final rows = [
+    (component: TextEditingController(), price: TextEditingController()),
+  ];
 
   @override
   void dispose() {
-    for(final controller in [...components, ...prices]) {
-      controller.dispose();
+    for(final row in rows) {
+      row.component.dispose();
+      row.price.dispose();
     }
     super.dispose();
   }
@@ -5256,24 +5258,20 @@ class _CostReviewScreenState extends State<_CostReviewScreen> {
   @override
   Widget build(BuildContext context) {
     final state = context.watch<EmergencyRequestState>();
-    final rows = [
-      for(var i = 0; i < 3; i++)
-        (name: components[i].text.trim(), price: prices[i].text.trim()),
-    ];
-    final partsTotal = rows.fold<int>(
-      0,
-      (sum, row) => sum + (int.tryParse(row.price) ?? 0),
-    );
-    final anyComplete = rows.any(
-      (row) => row.name.isNotEmpty && row.price.isNotEmpty,
-    );
-    final anyHalf = rows.any(
-      (row) => row.name.isEmpty != row.price.isEmpty,
-    );
     final provider = state.costFromProvider;
     final booking = state.domesticBooking;
     final source = provider ? state.activeJob : booking;
     final showField = provider && source?.quotedTotal == null;
+    final completeRows = <({String name, double price})>[];
+    var partsTotal = 0;
+    for(final row in rows) {
+      final name = row.component.text.trim();
+      final price = int.tryParse(row.price.text);
+      if(name.isNotEmpty && price != null) {
+        completeRows.add((name: name, price: price.toDouble()));
+        partsTotal += price;
+      }
+    }
     final receiptFee = booking?.receiptInspectionFee;
     double? decidedFee;
     if(provider) {
@@ -5284,10 +5282,12 @@ class _CostReviewScreenState extends State<_CostReviewScreen> {
       }
     }
     final feeNumber = receiptFee ?? decidedFee;
-    final feeText = feeNumber != null
-        ? 'Rs. ${feeNumber.toStringAsFixed(0)}'
-        : state.inspectionFeeText;
-    final feeValue = feeNumber ?? state.currentInspectionFee;
+    final feeValue = showField
+        ? state.providerProfile?.inspectionFee ?? state.currentInspectionFee
+        : feeNumber ?? state.currentInspectionFee;
+    final feeText = feeValue == null
+        ? 'x'
+        : 'Rs. ${feeValue.toStringAsFixed(0)}';
     final serviceCharges = source?.quotedTotal ?? 0;
     final inspectionCharges =
         source?.receiptInspectionFee ?? source?.inspectionFee ?? feeValue ?? 0;
@@ -5298,43 +5298,31 @@ class _CostReviewScreenState extends State<_CostReviewScreen> {
     return _FlowFrame(
       title: 'Confirm final cost',
       tab: state.costFromProvider ? null : _UserTab.services,
+      rightPadding: showField ? 0 : AppSpacing.space4,
       onBack: state.backFromCostReview,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if(showField) ...[
             Text(
-              'Review before payment',
+              'Payment Receipt',
               style: Theme.of(context).textTheme.headlineLarge,
             ),
             const SizedBox(height: AppSpacing.space4),
             Text(
-              'This amount does not include the inspection fee.',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: AppSpacing.space3),
-            Text(
               'Inspection fee: $feeText',
               style: Theme.of(context).textTheme.labelLarge,
             ),
-          ],
-          if(showField && !anyComplete) ...[
-            const SizedBox(height: AppSpacing.space2),
-            Text(
-              'Waiting for the repair total.',
-              style: Theme.of(context).textTheme.bodyLarge
-                  ?.copyWith(color: AppColors.muted),
-            ),
-          ],
-          if(showField) ...[
-            for(var i = 0; i < 3; i++) ...[
+            for(final row in rows) ...[
               const SizedBox(height: AppSpacing.space3),
-              Row(
+              LayoutBuilder(
+                key: ObjectKey(row.component),
+                builder: (context, constraints) => Row(
                 children: [
-                  Expanded(
-                    flex: 2,
+                  SizedBox(
+                    width: (constraints.maxWidth - AppSpacing.space4 - AppSpacing.space3) * 2 / 3,
                     child: TextField(
-                      controller: components[i],
+                      controller: row.component,
                       onChanged: (_) {
                         setState(() {});
                       },
@@ -5347,7 +5335,7 @@ class _CostReviewScreenState extends State<_CostReviewScreen> {
                   const SizedBox(width: AppSpacing.space3),
                   Expanded(
                     child: TextField(
-                      controller: prices[i],
+                      controller: row.price,
                       keyboardType: TextInputType.number,
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                       onChanged: (_) {
@@ -5359,21 +5347,58 @@ class _CostReviewScreenState extends State<_CostReviewScreen> {
                       ),
                     ),
                   ),
+                  if(row != rows.first)
+                    IconButton(
+                      tooltip: 'Remove row',
+                      icon: const Icon(Icons.remove_circle_outline),
+                      onPressed: () {
+                        setState(() {
+                          rows.remove(row);
+                        });
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          row.component.dispose();
+                          row.price.dispose();
+                        });
+                      },
+                    )
+                  else
+                    const SizedBox(width: 48),
                 ],
+                ),
               ),
             ],
+            const SizedBox(height: AppSpacing.space2),
+            Align(
+              child: _SecondaryButton(
+                label: 'Add tab',
+                onPressed: () {
+                  setState(() {
+                    rows.add((
+                      component: TextEditingController(),
+                      price: TextEditingController(),
+                    ));
+                  });
+                },
+              ),
+            ),
             const SizedBox(height: AppSpacing.space3),
-            Text(
-              'Parts total: Rs. $partsTotal',
-              textAlign: TextAlign.end,
-              style: Theme.of(context).textTheme.labelLarge,
+            Padding(
+              padding: const EdgeInsets.only(right: AppSpacing.space4),
+              child: Text(
+                'Parts total: Rs. $partsTotal',
+                textAlign: TextAlign.end,
+                style: Theme.of(context).textTheme.labelLarge,
+              ),
             ),
             if(feeValue != null) ...[
               const SizedBox(height: AppSpacing.space2),
-              Text(
-                'Final total: Rs. ${(partsTotal + feeValue).toStringAsFixed(0)}',
-                textAlign: TextAlign.end,
-                style: Theme.of(context).textTheme.labelLarge,
+              Padding(
+                padding: const EdgeInsets.only(right: AppSpacing.space4),
+                child: Text(
+                  'Final total: Rs. ${(partsTotal + feeValue).toStringAsFixed(0)}',
+                  textAlign: TextAlign.end,
+                  style: Theme.of(context).textTheme.labelLarge,
+                ),
               ),
             ],
           ],
@@ -5400,25 +5425,21 @@ class _CostReviewScreenState extends State<_CostReviewScreen> {
               style: Theme.of(context).textTheme.bodyLarge
                   ?.copyWith(color: AppColors.muted),
             ),
-          if(showField && anyComplete && !anyHalf) ...[
-            _ActionButton(
+          if(showField) ...[
+            Transform.translate(
+              offset: const Offset(-AppSpacing.space4 / 2, 0),
+              child: _ActionButton(
               label: 'Submit',
               color: AppColors.green,
-              onPressed: state.costWaiting
+              onPressed: state.costWaiting || completeRows.isEmpty
                   ? null
                   : () {
                       state.submitRepairTotal(
                         '$partsTotal',
-                        components: [
-                          for(final row in rows)
-                            if(row.name.isNotEmpty && row.price.isNotEmpty)
-                              (
-                                name: row.name,
-                                price: double.parse(row.price),
-                              ),
-                        ],
+                        components: completeRows,
                       );
                     },
+              ),
             ),
             const SizedBox(height: AppSpacing.space3),
           ],
@@ -5443,11 +5464,14 @@ class _CostReviewScreenState extends State<_CostReviewScreen> {
             ),
           ],
           if(showField)
-            _SecondaryButton(
-              label: 'Report an issue',
-              onPressed: () {
-                state.showDomesticNotice('The issue was saved on this phone.');
-              },
+            Transform.translate(
+              offset: const Offset(-AppSpacing.space4 / 2, 0),
+              child: _SecondaryButton(
+                label: 'Report an issue',
+                onPressed: () {
+                  state.showDomesticNotice('The issue was saved on this phone.');
+                },
+              ),
             ),
         ],
       ),
@@ -7413,6 +7437,7 @@ class _FlowFrame extends StatelessWidget {
     this.fill = false,
     this.groundOpacity = 1,
     this.trailing,
+    this.rightPadding = AppSpacing.space4,
   });
 
   final Widget child;
@@ -7425,6 +7450,7 @@ class _FlowFrame extends StatelessWidget {
   final bool fill;
   final double groundOpacity;
   final Widget? trailing;
+  final double rightPadding;
 
   TextStyle? titleStyle(BuildContext context) {
     return Theme.of(context).textTheme.labelLarge?.copyWith(
@@ -7527,7 +7553,12 @@ class _FlowFrame extends StatelessWidget {
                       ],
                     )
                   : SingleChildScrollView(
-                      padding: const EdgeInsets.all(AppSpacing.space4),
+                      padding: EdgeInsets.fromLTRB(
+                        AppSpacing.space4,
+                        AppSpacing.space4,
+                        rightPadding,
+                        AppSpacing.space4,
+                      ),
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(minHeight: 620),
                         child: child,

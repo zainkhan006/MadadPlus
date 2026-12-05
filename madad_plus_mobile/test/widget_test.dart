@@ -2064,7 +2064,7 @@ void main() {
     await tapText(tester, 'Accept job');
     await pumpAsync(tester);
     await confirmArrival(tester);
-    expect(find.text('Waiting for the repair total.'), findsOneWidget);
+    expect(find.text('Payment Receipt'), findsOneWidget);
 
     await fillPart(tester, 0, 'Pipe joint', '2000');
     expect(find.text('Accept'), findsNothing);
@@ -2090,7 +2090,7 @@ void main() {
     expect(find.text('Rs. 2500'), findsOneWidget);
     expect(find.text('Accept'), findsOneWidget);
     expect(find.text('Refuse'), findsOneWidget);
-    expect(find.text('Review before payment'), findsNothing);
+    expect(find.text('Payment Receipt'), findsNothing);
     expect(find.byType(TextField), findsNothing);
 
     await tapText(tester, 'Accept');
@@ -2629,10 +2629,11 @@ void main() {
     expect(find.text('Provider assigned'), findsOneWidget);
   });
 
-  testWidgets('part prices add up and send only the parts total', (
+  testWidgets('provider receipt keeps price focus and submits complete rows', (
     WidgetTester tester,
   ) async {
     final session = testSession();
+    session.api.providers[0] = session.api.providers[0].withFee(2500);
     session.api.seedJobs([
       DomesticBooking(
         requestId: 'job-1',
@@ -2656,6 +2657,8 @@ void main() {
         inspectionFee: 500,
         specialisationName: 'Plumber',
         receiptStatus: 'ACCEPTED',
+        receiptInspectionFee: 500,
+        finalTotal: 500,
         finishedAt: DateTime.now(),
       ),
       DomesticBooking(
@@ -2738,30 +2741,111 @@ void main() {
     await tapText(tester, 'Accept job');
     await pumpAsync(tester);
     await confirmArrival(tester);
-    expect(find.text('Repair total'), findsNothing);
+    expect(find.text('Payment Receipt'), findsOneWidget);
+    expect(find.text('Confirm final cost'), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.text('Payment Receipt')).style,
+      Theme.of(tester.element(find.text('Payment Receipt'))).textTheme.headlineLarge,
+    );
     expect(find.text('Inspection fee: Rs. 2500'), findsOneWidget);
+    expect(find.text('Parts total: Rs. 0'), findsOneWidget);
+    expect(find.text('Final total: Rs. 2500'), findsOneWidget);
+    final components = find.widgetWithText(TextField, 'Component');
+    final prices = find.widgetWithText(TextField, 'Price');
+    final submit = find.widgetWithText(ElevatedButton, 'Submit');
+    expect(components, findsOneWidget);
+    expect(prices, findsOneWidget);
+    expect(find.byTooltip('Remove row'), findsNothing);
+    expect(tester.widget<ElevatedButton>(submit).onPressed, isNull);
     final feeTop = tester.getTopLeft(find.text('Inspection fee: Rs. 2500')).dy;
-    final rowTop = tester
-        .getTopLeft(find.widgetWithText(TextField, 'Component').first)
-        .dy;
+    final rowTop = tester.getTopLeft(components.first).dy;
     expect(feeTop < rowTop, isTrue);
 
-    await fillPart(tester, 0, 'Capacitor', '100');
-    await tester.enterText(find.widgetWithText(TextField, 'Component').at(1), 'Fan');
+    await tester.enterText(components.first, 'Capacitor');
     await tester.pump();
-    expect(find.text('Submit'), findsNothing);
+    await tester.showKeyboard(prices.first);
+    final priceEditor = find.descendant(
+      of: prices.first,
+      matching: find.byType(EditableText),
+    );
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '5',
+        selection: TextSelection.collapsed(offset: 1),
+      ),
+    );
+    await tester.pump();
+    expect(tester.widget<ElevatedButton>(submit).onPressed, isNotNull);
+    expect(tester.widget<EditableText>(priceEditor).focusNode.hasFocus, isTrue);
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(find.text('Parts total: Rs. 5'), findsOneWidget);
 
-    await tester.enterText(find.widgetWithText(TextField, 'Price').at(1), '250');
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '53',
+        selection: TextSelection.collapsed(offset: 2),
+      ),
+    );
     await tester.pump();
-    expect(find.text('Parts total: Rs. 350'), findsOneWidget);
-    expect(find.text('Final total: Rs. 2850'), findsOneWidget);
+    expect(tester.widget<EditableText>(priceEditor).controller.text, '53');
+    expect(tester.widget<EditableText>(priceEditor).focusNode.hasFocus, isTrue);
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(find.text('Parts total: Rs. 53'), findsOneWidget);
+
+    tester.testTextInput.updateEditingValue(const TextEditingValue());
+    await tester.pump();
+    expect(tester.widget<ElevatedButton>(submit).onPressed, isNull);
+    expect(tester.widget<EditableText>(priceEditor).focusNode.hasFocus, isTrue);
+
+    await fillPart(tester, 0, 'Capacitor', '53');
+    for(var i = 0; i < 3; i++) {
+      await tapText(tester, 'Add tab');
+      expect(components, findsNWidgets(i + 2));
+      expect(prices, findsNWidgets(i + 2));
+      expect(
+        tester.getSize(components.last).width,
+        closeTo(tester.getSize(components.first).width, 0.01),
+      );
+      expect(
+        tester.getSize(prices.last).width,
+        closeTo(tester.getSize(prices.first).width, 0.01),
+      );
+    }
+    expect(
+      tester.getTopRight(find.byTooltip('Remove row').last).dx,
+      lessThanOrEqualTo(tester.getSize(find.byType(Scaffold).last).width),
+    );
+    expect(
+      tester.widget<TextField>(components.first).controller!.text,
+      'Capacitor',
+    );
+    expect(tester.widget<TextField>(prices.first).controller!.text, '53');
+    await tester.enterText(components.at(1), 'Name only');
+    await tester.pump();
+    await tester.enterText(prices.at(2), '900');
+    await tester.pump();
+    expect(tester.widget<ElevatedButton>(submit).onPressed, isNotNull);
+    expect(find.text('Parts total: Rs. 53'), findsOneWidget);
+    await fillPart(tester, 3, 'Fan', '250');
+    expect(find.text('Parts total: Rs. 303'), findsOneWidget);
+    expect(find.text('Final total: Rs. 2803'), findsOneWidget);
+    expect(find.byTooltip('Remove row'), findsNWidgets(3));
+    await tester.ensureVisible(find.byTooltip('Remove row').last);
+    await tester.tap(find.byTooltip('Remove row').last);
+    await tester.pump();
+    expect(components, findsNWidgets(3));
+    expect(prices, findsNWidgets(3));
+    expect(find.text('Parts total: Rs. 53'), findsOneWidget);
+    expect(find.text('Final total: Rs. 2553'), findsOneWidget);
+    await tapText(tester, 'Add tab');
+    await fillPart(tester, 3, 'Fan', '250');
 
     await tapText(tester, 'Submit');
     await pumpAsync(tester);
-    expect(session.api.jobs.first.quotedTotal, 350);
+    expect(session.api.jobs.first.quotedTotal, 303);
     expect(session.api.jobs.first.components.length, 2);
     expect(session.api.jobs.first.components.first.name, 'Capacitor');
-    expect(session.api.jobs.first.components.first.price, 100);
+    expect(session.api.jobs.first.components.first.price, 53);
     expect(session.api.jobs.first.components[1].name, 'Fan');
     expect(session.api.jobs.first.components[1].price, 250);
   });
