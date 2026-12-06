@@ -1,6 +1,6 @@
 const crypto = require("crypto");
 
-const codeLifeMs = 5000;
+const codeLifeMs = 30000;
 const nearMetres = 200;
 
 function reading(lat, lng) {
@@ -20,18 +20,12 @@ function distanceMetres(from, to) {
   return 6371000 * 2 * Math.atan2(Math.sqrt(arc), Math.sqrt(1 - arc));
 }
 
-// A code lives for one window, then stays valid as the previous code for one
-// more window so a scan that crosses a refresh still counts.
 function refreshCode(entry, now, userReading, makeCode = () => crypto.randomBytes(16).toString("hex")) {
-  let next = entry;
-  if (!next || now - next.current.at >= codeLifeMs) {
-    next = {
-      previous: next && now - next.current.at < codeLifeMs * 2 ? next.current : null,
-      current: { code: makeCode(), at: now, user: null }
-    };
+  if (!entry || now >= entry.expiresAt) {
+    return { code: makeCode(), expiresAt: now + codeLifeMs, user: userReading };
   }
-  if (userReading) next.current.user = userReading;
-  return next;
+  if (userReading) entry.user = userReading;
+  return entry;
 }
 
 function checkScan(entry, job, body, now) {
@@ -41,20 +35,15 @@ function checkScan(entry, job, body, now) {
     return { ok: false, reason: "No live code for this job" };
   }
 
-  let window = null;
-  if (body.code === entry.current.code && now - entry.current.at < codeLifeMs * 2) {
-    window = entry.current;
+  if (body.code !== entry.code || now >= entry.expiresAt) {
+    return { ok: false, reason: "That QR code is no longer valid. Ask the customer for a new one." };
   }
-  else if (entry.previous && body.code === entry.previous.code
-    && now - entry.current.at < codeLifeMs) {
-    window = entry.previous;
-  }
-  if (!window) return { ok: false, reason: "The code is no longer live" };
 
   const worker = reading(body.lat, body.lng);
-  if (!worker || !window.user) return { ok: false, reason: "A location reading is missing" };
+  if (!worker) return { ok: false, reason: "The worker's location is unavailable" };
+  if (!entry.user) return { ok: false, reason: "The customer's location is unavailable" };
   if (distanceMetres(worker, jobPoint) > nearMetres
-    || distanceMetres(window.user, jobPoint) > nearMetres) {
+    || distanceMetres(entry.user, jobPoint) > nearMetres) {
     return { ok: false, reason: "Both phones need to be at the job" };
   }
   return { ok: true };

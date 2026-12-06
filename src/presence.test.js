@@ -17,21 +17,25 @@ test("the current code is accepted when both phones are inside 200 metres", () =
   assert.equal(result.ok, true);
 });
 
-test("the previous code still counts for one window after a refresh", () => {
+test("the same code remains valid until exactly 30 seconds after issuance", () => {
   const make = codes();
-  let entry = refreshCode(null, 0, atJob, make);
-  entry = refreshCode(entry, 5000, atJob, make);
-  const result = checkScan(entry, job, { code: "code-1", ...atJob }, 6000);
-  assert.equal(result.ok, true);
+  const entry = refreshCode(null, 1000, atJob, make);
+  const scan = { code: "code-1", ...atJob };
+  assert.equal(refreshCode(entry, 30000, atJob, make), entry);
+  assert.equal(entry.expiresAt, 31000);
+  assert.equal(checkScan(entry, job, scan, 30999).ok, true);
+  assert.equal(checkScan(entry, job, scan, 31000).ok, false);
 });
 
-test("a code from two refreshes back is rejected", () => {
+test("regeneration gives a fresh 30-second window and rejects the old code", () => {
   const make = codes();
-  let entry = refreshCode(null, 0, atJob, make);
-  entry = refreshCode(entry, 5000, atJob, make);
-  entry = refreshCode(entry, 10000, atJob, make);
-  const result = checkScan(entry, job, { code: "code-1", ...atJob }, 11000);
-  assert.equal(result.ok, false);
+  const original = refreshCode(null, 0, atJob, make);
+  const replacement = refreshCode(original, 45000, atJob, make);
+  assert.equal(replacement.code, "code-2");
+  assert.equal(replacement.expiresAt, 75000);
+  assert.equal(checkScan(replacement, job, { code: original.code, ...atJob }, 45000).ok, false);
+  assert.equal(checkScan(replacement, job, { code: replacement.code, ...atJob }, 74999).ok, true);
+  assert.equal(checkScan(replacement, job, { code: replacement.code, ...atJob }, 75000).ok, false);
 });
 
 test("a worker reading beyond 200 metres is rejected", () => {
@@ -50,6 +54,14 @@ test("a job with no saved location is rejected", () => {
   const entry = refreshCode(null, 0, atJob, codes());
   const result = checkScan(entry, { lat: null, lng: null }, { code: "code-1", ...atJob }, 1000);
   assert.equal(result.ok, false);
+});
+
+test("a missing location is rejected and a valid retry can still count", () => {
+  const entry = refreshCode(null, 0, atJob, codes());
+  assert.equal(checkScan(entry, job, { code: entry.code }, 1000).ok, false);
+  assert.equal(checkScan(entry, job, { code: entry.code, ...atJob }, 2000).ok, true);
+  const noCustomer = refreshCode(null, 0, null, codes());
+  assert.equal(checkScan(noCustomer, job, { code: noCustomer.code, ...atJob }, 1000).ok, false);
 });
 
 test("a user location sent with the scan is ignored", () => {

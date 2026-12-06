@@ -2183,13 +2183,14 @@ app.post("/api/v1/domestic-requests/:requestId/presence-code", async (req, res) 
   try {
     const job = await getDomesticRequest(req.params.requestId);
     if (!job) return res.status(404).json({ error: "Domestic request not found" });
+    const serverTime = Date.now();
     const entry = refreshCode(
       presenceCodes.get(job.requestId),
-      Date.now(),
+      serverTime,
       reading(req.body?.lat, req.body?.lng)
     );
     presenceCodes.set(job.requestId, entry);
-    res.json({ code: entry.current.code });
+    res.json({ code: entry.code, expiresAt: entry.expiresAt, serverTime });
   } catch (error) {
     console.error(error.message);
     res.status(500).json({ error: "Unable to make a presence code" });
