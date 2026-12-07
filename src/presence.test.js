@@ -11,7 +11,7 @@ function codes() {
   return () => `code-${++count}`;
 }
 
-test("the current code is accepted when both phones are inside 200 metres", () => {
+test("the current code is accepted when both phones have a location", () => {
   const entry = refreshCode(null, 0, atJob, codes());
   const result = checkScan(entry, job, { code: "code-1", ...atJob }, 1000);
   assert.equal(result.ok, true);
@@ -38,16 +38,10 @@ test("regeneration gives a fresh 30-second window and rejects the old code", () 
   assert.equal(checkScan(replacement, job, { code: replacement.code, ...atJob }, 75000).ok, false);
 });
 
-test("a worker reading beyond 200 metres is rejected", () => {
-  const entry = refreshCode(null, 0, atJob, codes());
-  const result = checkScan(entry, job, { code: "code-1", ...farAway }, 1000);
-  assert.equal(result.ok, false);
-});
-
-test("a user reading beyond 200 metres is rejected", () => {
+test("a scan is accepted when both phones are far from the job", () => {
   const entry = refreshCode(null, 0, farAway, codes());
-  const result = checkScan(entry, job, { code: "code-1", ...atJob }, 1000);
-  assert.equal(result.ok, false);
+  const result = checkScan(entry, job, { code: "code-1", ...farAway }, 1000);
+  assert.equal(result.ok, true);
 });
 
 test("a job with no saved location is rejected", () => {
@@ -65,13 +59,14 @@ test("a missing location is rejected and a valid retry can still count", () => {
 });
 
 test("a user location sent with the scan is ignored", () => {
-  const entry = refreshCode(null, 0, farAway, codes());
-  const result = checkScan(entry, job, {
-    code: "code-1",
+  const noCustomer = refreshCode(null, 0, null, codes());
+  const result = checkScan(noCustomer, job, {
+    code: noCustomer.code,
     ...atJob,
     userLat: atJob.lat,
     userLng: atJob.lng,
     user: atJob
   }, 1000);
   assert.equal(result.ok, false);
+  assert.equal(result.reason, "The customer's location is unavailable");
 });
