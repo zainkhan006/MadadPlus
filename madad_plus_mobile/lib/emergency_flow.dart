@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' show ImageFilter;
+import 'dart:ui' show FontFeature, ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -162,6 +162,16 @@ class _EmergencyFlowState extends State<EmergencyFlow>
       case EmergencyScreen.emergencyComplete:
         return const _EmergencyCompleteScreen();
     }
+  }
+}
+
+const _presenceScreenChannel = MethodChannel('com.madadplus/screen_secure');
+
+Future<void> _setPresenceScreenSecure(bool secure) async {
+  try {
+    await _presenceScreenChannel.invokeMethod<void>('setSecure', secure);
+  } on MissingPluginException {
+    return;
   }
 }
 
@@ -1843,6 +1853,7 @@ class _HomeScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = context.watch<EmergencyRequestState>();
+    final tracked = state.openTrackingBookings;
     return _FlowFrame(
       plainChrome: true,
       title: state.homeTitle,
@@ -1885,8 +1896,234 @@ class _HomeScreen extends StatelessWidget {
               },
             ),
           ),
+          if(tracked.isNotEmpty) ...[
+            const SizedBox(height: AppSpacing.space5),
+            _HomeTrackingCarousel(items: tracked),
+          ],
         ],
         ),
+      ),
+    );
+  }
+}
+
+const _ambulanceTrackingColor = Color(0xFFA6051A);
+const _workerTrackingColor = Color(0xFF00594F);
+
+class _HomeTrackingCarousel extends StatefulWidget {
+  const _HomeTrackingCarousel({required this.items});
+
+  final List<HomeTrackingItem> items;
+
+  @override
+  State<_HomeTrackingCarousel> createState() => _HomeTrackingCarouselState();
+}
+
+class _HomeTrackingCarouselState extends State<_HomeTrackingCarousel> {
+  final _pages = PageController();
+  Timer? _ticker;
+  var _ticks = 0;
+  var _page = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      _ticks += 1;
+      if(_ticks % 15 == 0) {
+        unawaited(context.read<EmergencyRequestState>().refreshOpenBookings());
+      }
+      setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    _pages.dispose();
+    super.dispose();
+  }
+
+  List<(String?, String)> _slots(HomeTrackingItem item, DateTime now) {
+    final call = item.call;
+    if(call != null) {
+      final ambulance = call.assignment;
+      if(ambulance == null) {
+        return [
+          ('Driver name', 'Waiting for a driver'),
+          ('Amb label', ''),
+          ('ETA', ''),
+          ('Driver Phone', ''),
+        ];
+      }
+      final name = ambulance.driverName?.trim() ?? '';
+      if(item.hospitalLeg) {
+        return [
+          ('Driver name', name),
+          ('Amb label', ambulance.label),
+          ('ETA', 'Going to the hospital'),
+          (null, call.hospitalName?.trim() ?? ''),
+        ];
+      }
+      final seconds = item.secondsLeft(now);
+      return [
+        ('Driver name', name),
+        ('Amb label', ambulance.label),
+        (
+          'ETA',
+          seconds == null
+              ? ''
+              : seconds > 0
+                  ? 'Here in $seconds seconds'
+                  : 'At your location',
+        ),
+        ('Driver Phone', ambulance.driverPhone?.trim() ?? ''),
+      ];
+    }
+    final booking = item.booking!;
+    if(booking.status == 'PENDING') {
+      return [
+        ('Worker Name', 'Waiting for a worker'),
+        ('Job Type', ''),
+        ('ETA', ''),
+        ('Worker Phone', ''),
+      ];
+    }
+    return [
+      ('Worker Name', booking.providerName?.trim() ?? ''),
+      ('Job Type', booking.specialisationName?.trim() ?? item.trade ?? ''),
+      ('ETA', 'ETA unavailable'),
+      ('Worker Phone', booking.providerPhone?.trim() ?? ''),
+    ];
+  }
+
+  Widget _slot(HomeTrackingItem item, int index, (String?, String) slot) {
+    const white = Colors.white;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: 20,
+          child: slot.$1 == null
+              ? null
+              : Text(
+                  slot.$1!,
+                  style: const TextStyle(
+                    fontFamily: 'GeneralSans',
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: white,
+                  ),
+                ),
+        ),
+        const SizedBox(height: AppSpacing.space2),
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+            slot.$2,
+            key: ValueKey('tracking-value-${item.id}-$index'),
+            textAlign: TextAlign.left,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontFamily: 'GeneralSans',
+              fontSize: 16,
+              fontWeight: FontWeight.w500,
+              color: white,
+            ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _dots(int current) {
+    if(widget.items.length < 2) {
+      return const SizedBox.shrink();
+    }
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        for(var index = 0; index < widget.items.length; index++)
+          Container(
+            key: ValueKey('tracking-dot-$index'),
+            width: 8,
+            height: 8,
+            margin: const EdgeInsets.symmetric(horizontal: 4),
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: index == current ? Colors.white : Colors.transparent,
+              border: Border.all(color: Colors.white, width: 1.5),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _card(HomeTrackingItem item, int current, DateTime now) {
+    final slots = _slots(item, now);
+    return Material(
+      key: ValueKey('tracking-card-${item.id}'),
+      color: item.isAmbulance ? _ambulanceTrackingColor : _workerTrackingColor,
+      borderRadius: BorderRadius.circular(AppRadius.lg),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () {
+          unawaited(context.read<EmergencyRequestState>().openTrackedBooking(item));
+        },
+        child: Padding(
+          padding: const EdgeInsets.all(AppSpacing.space4),
+          child: Column(
+            children: [
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.start,
+                  children: [
+                    for(final row in [0, 2]) ...[
+                      if(row == 2) const SizedBox(height: AppSpacing.space5),
+                      Expanded(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(child: _slot(item, row, slots[row])),
+                            const SizedBox(width: AppSpacing.space3),
+                            Expanded(child: _slot(item, row + 1, slots[row + 1])),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: AppSpacing.space3),
+              _dots(current),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = widget.items;
+    final current = _page.clamp(0, items.length - 1);
+    final now = DateTime.now();
+    final height = (MediaQuery.sizeOf(context).height * 0.36).clamp(250.0, 340.0);
+    return SizedBox(
+      key: const Key('home-tracking'),
+      height: height,
+      child: PageView.builder(
+        controller: _pages,
+        itemCount: items.length,
+        onPageChanged: (page) {
+          setState(() {
+            _page = page;
+          });
+        },
+        itemBuilder: (context, index) => _card(items[index], current, now),
       ),
     );
   }
@@ -3116,6 +3353,7 @@ class _EmergencySearchScreen extends StatelessWidget {
     return _FlowFrame(
       emergency: true,
       title: 'Finding help',
+      onBack: state.isRequesting ? null : state.reset,
       child: Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -3163,6 +3401,7 @@ class _EmergencyAssignedScreen extends StatelessWidget {
     return _FlowFrame(
       emergency: true,
       title: 'Help assigned',
+      onBack: state.reset,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -3279,6 +3518,7 @@ class _EmergencyEnRouteScreen extends StatelessWidget {
     return _FlowFrame(
       emergency: true,
       title: 'Ambulance en route',
+      onBack: state.reset,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -3336,6 +3576,7 @@ class _EmergencyApproachingScreen extends StatelessWidget {
     return _FlowFrame(
       emergency: true,
       title: 'Ambulance approaching',
+      onBack: state.reset,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -3491,6 +3732,7 @@ class _EmergencyArrivedScreen extends StatelessWidget {
     return _FlowFrame(
       emergency: true,
       title: 'Ambulance arrived',
+      onBack: state.isCompleting ? null : state.reset,
       child: Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -4165,79 +4407,140 @@ Future<void> _showProviderSort(
   EmergencyRequestState state,
 ) async {
   var by = state.providerSort?.by;
-  var ascending = state.providerSort?.ascending ?? true;
-  final choice = await showDialog<({ProviderSortBy by, bool ascending})>(
+  final reduceMotion = MediaQuery.disableAnimationsOf(context);
+  final solidSheet = reduceMotion || MediaQuery.highContrastOf(context);
+  final choice = await showModalBottomSheet<ProviderSortBy>(
     context: context,
-    builder: (dialogContext) => StatefulBuilder(
-      builder: (context, setDialogState) => Dialog(
-        backgroundColor: AppColors.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(AppSpacing.space4),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Sort by',
-                      style: Theme.of(context).textTheme.headlineSmall,
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: ascending ? 'Ascending' : 'Descending',
-                    icon: Icon(ascending ? Icons.arrow_upward : Icons.arrow_downward),
-                    onPressed: () => setDialogState(() => ascending = !ascending),
-                  ),
-                ],
+    backgroundColor: Colors.transparent,
+    barrierColor: const Color(0x8A17212F),
+    isScrollControlled: true,
+    sheetAnimationStyle: AnimationStyle(
+      duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 320),
+      reverseDuration: reduceMotion ? Duration.zero : const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    ),
+    builder: (sheetContext) => StatefulBuilder(
+      builder: (context, setSheetState) {
+        final optionStyle = Theme.of(context).textTheme.bodyLarge?.copyWith(
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0,
+        );
+        return Padding(
+          padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+          child: ClipRRect(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(
+                sigmaX: solidSheet ? 0 : 20,
+                sigmaY: solidSheet ? 0 : 20,
               ),
-              RadioGroup<ProviderSortBy>(
-                groupValue: by,
-                onChanged: (value) => setDialogState(() => by = value),
-                child: const Column(
-                  children: [
-                    RadioListTile(
-                      value: ProviderSortBy.rating,
-                      title: Text('Rating'),
-                      activeColor: AppColors.blue,
-                      contentPadding: EdgeInsets.zero,
+              child: Material(
+                color: solidSheet ? AppColors.surface : const Color(0xC7FFFFFF),
+                child: DecoratedBox(
+                decoration: BoxDecoration(
+                  border: Border(
+                    top: BorderSide(
+                      color: solidSheet ? AppColors.ink : const Color(0x66FFFFFF),
                     ),
-                    RadioListTile(
-                      value: ProviderSortBy.distance,
-                      title: Text('Distance'),
-                      activeColor: AppColors.blue,
-                      contentPadding: EdgeInsets.zero,
+                  ),
+                ),
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      AppSpacing.space4,
+                      AppSpacing.space2,
+                      AppSpacing.space4,
+                      AppSpacing.space4,
                     ),
-                  ],
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const ExcludeSemantics(
+                          child: Center(
+                            child: _SheetGrabber(),
+                          ),
+                        ),
+                        const SizedBox(height: AppSpacing.space3),
+                        RadioGroup<ProviderSortBy>(
+                          groupValue: by,
+                          onChanged: (value) => setSheetState(() => by = value),
+                          child: Column(
+                            children: [
+                              RadioListTile<ProviderSortBy>(
+                                value: ProviderSortBy.rating,
+                                title: Text(
+                                  'Sort by rating, highest to lowest',
+                                  style: optionStyle,
+                                ),
+                                activeColor: AppColors.blue,
+                                controlAffinity: ListTileControlAffinity.leading,
+                                contentPadding: EdgeInsets.zero,
+                              ),
+                              RadioListTile<ProviderSortBy>(
+                                value: ProviderSortBy.distance,
+                                title: Text(
+                                  'Sort by distance, lowest to highest',
+                                  style: optionStyle,
+                                ),
+                                activeColor: AppColors.blue,
+                                controlAffinity: ListTileControlAffinity.leading,
+                                contentPadding: EdgeInsets.zero,
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: AppSpacing.space3),
+                        Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: _PressScale(
+                            child: FilledButton(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: AppColors.blue,
+                                foregroundColor: AppColors.surface,
+                                disabledBackgroundColor: AppColors.line,
+                                minimumSize: const Size(48, 48),
+                                shape: const StadiumBorder(),
+                              ),
+                              onPressed: by == null ? null : () {
+                                Navigator.pop(sheetContext, by);
+                              },
+                              child: const Text('Apply'),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
                 ),
               ),
-              const SizedBox(height: AppSpacing.space3),
-              Align(
-                alignment: AlignmentDirectional.centerEnd,
-                child: FilledButton(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AppColors.blue,
-                    foregroundColor: AppColors.surface,
-                    minimumSize: const Size(48, 48),
-                  ),
-                  onPressed: by == null ? null : () {
-                    Navigator.pop(dialogContext, (by: by!, ascending: ascending));
-                  },
-                  child: const Text('Apply'),
-                ),
-              ),
-            ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     ),
   );
   if(choice != null && context.mounted) {
-    await state.applyProviderSort(choice.by, ascending: choice.ascending);
+    await state.applyProviderSort(choice);
+  }
+}
+
+class _SheetGrabber extends StatelessWidget {
+  const _SheetGrabber();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 36,
+      height: 5,
+      decoration: BoxDecoration(
+        color: AppColors.ink.withValues(alpha: 0.22),
+        borderRadius: BorderRadius.circular(3),
+      ),
+    );
   }
 }
 
@@ -4871,7 +5174,9 @@ class _DomesticJobScreenState extends State<_DomesticJobScreen> {
       DomesticJob.inProgress ||
       DomesticJob.costReview => inProgress(context, state),
       DomesticJob.refused => refused(context, state),
-      DomesticJob.presence => const _PresenceCodeScreen(),
+      DomesticJob.presence => _PresenceCodeScreen(
+        key: ValueKey(state.domesticBooking?.requestId),
+      ),
       DomesticJob.complete => rating(context, state),
     };
   }
@@ -6738,8 +7043,6 @@ class _ProviderScanScreen extends StatefulWidget {
 }
 
 class _ProviderScanScreenState extends State<_ProviderScanScreen> {
-  String? lastCode;
-
   Widget cameraProblem(BuildContext context) {
     return ColoredBox(
       color: AppColors.surface,
@@ -6771,26 +7074,37 @@ class _ProviderScanScreenState extends State<_ProviderScanScreen> {
               height: 360,
               child: MobileScanner(
                 onDetect: (capture) {
-                  final code = capture.barcodes.isEmpty
-                      ? null
-                      : capture.barcodes.first.rawValue;
-                  if(code == null || code == lastCode || state.presenceChecking) {
-                    return;
+                  for(final barcode in capture.barcodes) {
+                    final code = barcode.rawValue;
+                    if(barcode.format == BarcodeFormat.qrCode && code != null && code.isNotEmpty) {
+                      unawaited(state.submitPresenceScan(code));
+                      break;
+                    }
                   }
-                  lastCode = code;
-                  state.submitPresenceScan(code);
                 },
                 errorBuilder: (context, _) => cameraProblem(context),
               ),
             ),
           ),
-          if(state.presenceNotice != null) ...[
+          if(state.presenceChecking || state.presenceNotice != null) ...[
             const SizedBox(height: AppSpacing.space4),
-            Text(
-              state.presenceNotice!,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodyLarge,
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                state.presenceNotice ?? 'Checking the QR code…',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodyLarge,
+              ),
             ),
+            if(state.presenceNotice != null) ...[
+              const SizedBox(height: AppSpacing.space2),
+              Center(
+                child: _SecondaryButton(
+                  label: 'Try again',
+                  onPressed: () => state.showPresenceNotice(null),
+                ),
+              ),
+            ],
           ],
         ],
       ),
@@ -6799,29 +7113,90 @@ class _ProviderScanScreenState extends State<_ProviderScanScreen> {
 }
 
 class _PresenceCodeScreen extends StatefulWidget {
-  const _PresenceCodeScreen();
+  const _PresenceCodeScreen({super.key});
 
   @override
   State<_PresenceCodeScreen> createState() => _PresenceCodeScreenState();
 }
 
 class _PresenceCodeScreenState extends State<_PresenceCodeScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  static const double qrSize = 220;
   late final AnimationController entrance = AnimationController.unbounded(
     vsync: this,
   );
-  Timer? refresh;
+  Timer? countdown;
+  DateTime? expiresAt;
+  QrCode? qr;
+  String? generationError;
+  var generating = false;
   var started = false;
   var leaving = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_setPresenceScreenSecure(true));
+    unawaited(generateCode());
+  }
+
+  Future<void> generateCode() async {
+    if(generating || leaving || remainingMicroseconds != 0) return;
     final state = context.read<EmergencyRequestState>();
-    state.refreshPresenceCode();
-    refresh = Timer.periodic(const Duration(seconds: 5), (_) {
-      state.refreshPresenceCode();
+    setState(() {
+      generating = true;
+      generationError = null;
     });
+    try {
+      final issued = await state.requestPresenceCode();
+      if(!mounted || leaving) return;
+      final image = QrValidator.validate(data: issued.code).qrCode;
+      if(image == null) {
+        throw const ApiException('The code could not be loaded. Try again.');
+      }
+      setState(() {
+        qr = image;
+        expiresAt = issued.expiresAt;
+        generating = false;
+      });
+      scheduleCountdown();
+    } catch (error) {
+      if(!mounted || leaving) return;
+      setState(() {
+        generating = false;
+        generationError = error is ApiException
+            ? error.message
+            : 'The code could not be loaded. Try again.';
+      });
+    }
+  }
+
+  int get remainingMicroseconds => math.max(
+    0,
+    expiresAt?.difference(DateTime.now()).inMicroseconds ?? 0,
+  );
+
+  void scheduleCountdown() {
+    countdown?.cancel();
+    final remaining = remainingMicroseconds;
+    if(remaining == 0) return;
+    const second = Duration.microsecondsPerSecond;
+    // Redraw at the next whole second, or at expiry for the final tick.
+    countdown = Timer(Duration(microseconds: (remaining - 1) % second + 1), () {
+      setState(() {});
+      scheduleCountdown();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if(state == AppLifecycleState.resumed) {
+      setState(() {});
+      scheduleCountdown();
+    } else {
+      countdown?.cancel();
+    }
   }
 
   @override
@@ -6859,7 +7234,9 @@ class _PresenceCodeScreenState extends State<_PresenceCodeScreen>
 
   @override
   void dispose() {
-    refresh?.cancel();
+    unawaited(_setPresenceScreenSecure(false));
+    WidgetsBinding.instance.removeObserver(this);
+    countdown?.cancel();
     entrance.dispose();
     super.dispose();
   }
@@ -6870,8 +7247,56 @@ class _PresenceCodeScreenState extends State<_PresenceCodeScreen>
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final name = state.domesticBooking?.userName?.trim() ?? '';
     final initial = name.isEmpty ? '' : name.characters.first.toUpperCase();
-    final code = state.presenceCode;
+    final image = qr;
     final textTheme = Theme.of(context).textTheme;
+    final seconds = (remainingMicroseconds / Duration.microsecondsPerSecond).ceil();
+    final countdownOrButton = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IndexedStack(
+          alignment: Alignment.center,
+          index: generating ? 2 : seconds > 0 ? 0 : 1,
+          children: [
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'The qr code will expire in:',
+                  textAlign: TextAlign.center,
+                  style: textTheme.bodyMedium,
+                ),
+                const SizedBox(height: AppSpacing.space1),
+                Text(
+                  '${seconds}s',
+                  style: textTheme.titleLarge?.copyWith(
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+            SizedBox(
+              width: qrSize,
+              child: FilledButton(
+                onPressed: !generating && seconds == 0 ? generateCode : null,
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppColors.blue,
+                  minimumSize: const Size(0, 48),
+                ),
+                child: const Text('Generate new QR code', textAlign: TextAlign.center),
+              ),
+            ),
+            const Text('Generating QR code…', textAlign: TextAlign.center),
+          ],
+        ),
+        if(generationError case final message?) ...[
+          const SizedBox(height: AppSpacing.space2),
+          Semantics(
+            liveRegion: true,
+            child: Text(message, textAlign: TextAlign.center, style: textTheme.bodyMedium),
+          ),
+        ],
+      ],
+    );
 
     final card = Stack(
       clipBehavior: Clip.none,
@@ -6909,17 +7334,20 @@ class _PresenceCodeScreenState extends State<_PresenceCodeScreen>
               ),
               const SizedBox(height: AppSpacing.space4),
               SizedBox.square(
-                dimension: 220,
-                child: code == null
-                    ? const Center(
-                        child: CircularProgressIndicator(color: AppColors.blue),
-                      )
-                    : QrImageView(
-                        data: code,
-                        size: 220,
-                        padding: EdgeInsets.zero,
+                dimension: qrSize,
+                child: image != null
+                    ? QrImageView.withQr(
+                        qr: image,
+                        size: qrSize,
+                        // Leave four white modules on each side of the symbol.
+                        padding: EdgeInsets.all(qrSize * 4 / (image.moduleCount + 8)),
                         backgroundColor: AppColors.surface,
-                      ),
+                      )
+                    : generating
+                        ? const Center(
+                            child: CircularProgressIndicator(color: AppColors.blue),
+                          )
+                        : null,
               ),
               const SizedBox(height: AppSpacing.space4),
               Text(
@@ -6978,22 +7406,34 @@ class _PresenceCodeScreenState extends State<_PresenceCodeScreen>
               ),
             ),
             Expanded(
-              child: Center(
-                child: Padding(
+              child: LayoutBuilder(
+                builder: (context, constraints) => SingleChildScrollView(
                   padding: const EdgeInsets.symmetric(horizontal: AppSpacing.space5),
-                  child: AnimatedBuilder(
-                    animation: entrance,
-                    builder: (context, child) {
-                      final t = entrance.value;
-                      return Opacity(
-                        opacity: t.clamp(0.0, 1.0),
-                        child: Transform.translate(
-                          offset: Offset(0, reduceMotion ? 0 : (1 - t) * 48),
-                          child: child,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                    child: Center(
+                      child: AnimatedBuilder(
+                        animation: entrance,
+                        builder: (context, child) {
+                          final t = entrance.value;
+                          return Opacity(
+                            opacity: t.clamp(0.0, 1.0),
+                            child: Transform.translate(
+                              offset: Offset(0, reduceMotion ? 0 : (1 - t) * 48),
+                              child: child,
+                            ),
+                          );
+                        },
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            card,
+                            const SizedBox(height: AppSpacing.space4),
+                            countdownOrButton,
+                          ],
                         ),
-                      );
-                    },
-                    child: card,
+                      ),
+                    ),
                   ),
                 ),
               ),
