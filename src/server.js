@@ -16,6 +16,10 @@ const {
   requestPayload
 } = require("./dispatch");
 const { reading, refreshCode, checkScan } = require("./presence");
+const {
+  acceptBooking, conflictMessage, finishBooking, startBooking, validScheduledAt,
+  waitingToStart, windowAvailable
+} = require("./booking-windows");
 
 const app = express();
 const server = http.createServer(app);
@@ -139,6 +143,9 @@ function domesticRequestPayload(request, components = []) {
     lng: coordinate(request.lng),
     photoIds: request.photo_ids || [],
     scheduledAt: request.scheduled_at ?? null,
+    startedAt: request.window_start_at ? request.started_at : null,
+    finishedAt: request.finished_at,
+    waitingToStart: waitingToStart(request),
     createdAt: request.created_at,
     updatedAt: request.updated_at,
     specialisation: request.specialisation_id
@@ -206,6 +213,7 @@ async function getDomesticRequest(requestId) {
       "r.description",
       "r.address",
       "r.scheduled_at", "r.photo_ids",
+      "r.window_start_at", "r.started_at", "r.finished_at",
       "r.created_at",
       "r.updated_at",
       "r.specialisation_id",
@@ -1806,17 +1814,21 @@ app.patch("/api/v1/providers/:providerId/rating", async (req, res) => {
   }
 });
 
-function validScheduledAt(value) {
-  const isoTimestamp = /^(?!0000)\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:[0-5]\d)$/;
-  if (typeof value !== "string" || !isoTimestamp.test(value) || !Number.isFinite(Date.parse(value))) {
-    return false;
-  }
-  const date = value.slice(0, 10);
-  return new Date(date + "T00:00:00Z").toISOString().slice(0, 10) === date;
-}
-
 const { validSelection, installPhotoRoutes, checkSubmission, clearSkipped } = require("./job-photos");
 installPhotoRoutes(app, db);
+
+app.get("/api/v1/providers/:providerId/availability", async (req, res) => {
+  if (!validScheduledAt(req.query.start)) {
+    return res.status(400).json({ error: "A start time with a time zone is required" });
+  }
+  try {
+    const available = await windowAvailable(db, req.params.providerId, new Date(req.query.start));
+    res.json({ available });
+  } catch (error) {
+    console.error(error.message);
+    res.status(500).json({ error: "Unable to check provider availability" });
+  }
+});
 
 app.post("/api/v1/domestic-requests", async (req, res) => {
   const {
@@ -1856,6 +1868,7 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
       const provider = await trx("providers")
         .select("id", "specialisation_id", "status")
         .where("id", providerId)
+        .forUpdate()
         .first();
       if (!provider) return { statusCode: 404, body: { error: "Provider not found" } };
       if (provider.specialisation_id !== specialisationId) {
@@ -1866,6 +1879,15 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
         const prior = await checkSubmission(trx, photoSubmission, photoIds, userId);
         if (prior) return prior;
       }
+      const now = new Date();
+      const start = scheduledAt == null ? now : new Date(scheduledAt);
+      if (scheduledAt != null && start <= now) {
+        return { statusCode: 400, body: { error: "Choose a time in the future." } };
+      }
+      if (!(await windowAvailable(trx, providerId, start))) {
+        return { statusCode: 409, body: { error: conflictMessage } };
+      }
+
       const [request] = await trx("domestic_requests")
         .insert({
           user_id: userId,
@@ -1874,7 +1896,7 @@ app.post("/api/v1/domestic-requests", async (req, res) => {
           description: String(description).trim(),
           address: String(address).trim(),
           ...(photoSubmission ? { photo_submission: photoSubmission, photo_ids: JSON.stringify(photoIds) } : {}),
-          scheduled_at: scheduledAt == null ? null : new Date(scheduledAt),
+          scheduled_at: scheduledAt == null ? null : start,
           location: validCoordinates(lat, lng) ? point(trx, lat, lng) : null,
           status: "PENDING"
         })
@@ -1925,6 +1947,7 @@ app.get("/api/v1/providers/:providerId/requests", async (req, res) => {
         "r.description",
         "r.address",
         "r.scheduled_at", "r.photo_ids",
+        "r.window_start_at", "r.started_at", "r.finished_at",
         "r.created_at",
         "r.updated_at",
         "r.specialisation_id",
@@ -1962,18 +1985,42 @@ app.get("/api/v1/providers/:providerId/requests", async (req, res) => {
 
 app.patch("/api/v1/providers/:providerId/requests/:requestId/accept", async (req, res) => {
   try {
-    const updated = await db("domestic_requests")
-      .where({ id: req.params.requestId, provider_id: req.params.providerId, status: "PENDING" })
-      .update({ status: "ACCEPTED", updated_at: db.fn.now() });
-    if (updated !== 1) {
-      return res.status(409).json({ error: "Request is not pending for this provider" });
-    }
+    const error = await acceptBooking(db, req.params.providerId, req.params.requestId);
+    if (error) return res.status(409).json({ error });
     const payload = await getDomesticRequest(req.params.requestId);
     emitDomesticRequest(payload, "domestic.accepted");
     res.json(payload);
   } catch (error) {
     console.error(error.message);
     res.status(500).json({ error: "Unable to accept domestic request" });
+  }
+});
+
+app.patch("/api/v1/providers/:providerId/requests/:requestId/start", async (req, res) => {
+  try {
+    const error = await startBooking(db, req.params.providerId, req.params.requestId);
+    if (error) return res.status(409).json({ error });
+    const payload = await getDomesticRequest(req.params.requestId);
+    emitDomesticRequest(payload, "domestic.started");
+    res.json(payload);
+  } catch (error) {
+    console.error(error.message);
+    res.status(500).json({ error: "Unable to start domestic request" });
+  }
+});
+
+app.patch("/api/v1/providers/:providerId/requests/:requestId/finish", async (req, res) => {
+  try {
+    const updated = await finishBooking(db, req.params.requestId, req.params.providerId);
+    const payload = await getDomesticRequest(req.params.requestId);
+    if (payload?.provider?.id !== req.params.providerId || !payload.finishedAt) {
+      return res.status(409).json({ error: "This job is not active for this provider" });
+    }
+    if (updated) emitDomesticRequest(payload, "domestic.work_finished");
+    res.json(payload);
+  } catch (error) {
+    console.error(error.message);
+    res.status(500).json({ error: "Unable to finish domestic request" });
   }
 });
 
@@ -2110,6 +2157,7 @@ app.post("/api/v1/domestic-requests/:requestId/cost-decision", async (req, res) 
           responded_at: trx.fn.now(),
           updated_at: trx.fn.now()
         });
+      if (!accepted) await finishBooking(trx, request.id);
       return { statusCode: 200 };
     });
 
@@ -2162,7 +2210,11 @@ app.post("/api/v1/domestic-requests/:requestId/payment", async (req, res) => {
       return trx("domestic_requests")
         .where({ id: req.params.requestId, payment_code: code })
         .whereNull("payment_confirmed_at")
-        .update({ payment_confirmed_at: trx.fn.now(), updated_at: trx.fn.now() });
+        .update({
+          payment_confirmed_at: trx.fn.now(),
+          finished_at: trx.raw("coalesce(finished_at, now())"),
+          updated_at: trx.fn.now()
+        });
     });
     if (updated !== 1) {
       return res.status(409).json({ error: "That code did not match. Scan the code on the worker's phone." });
@@ -2207,9 +2259,11 @@ app.post("/api/v1/domestic-requests/:requestId/presence-scan", async (req, res) 
       lng: req.body?.lng
     }, Date.now());
     if (!result.ok) return res.status(409).json({ error: result.reason });
+    await finishBooking(db, job.requestId);
     presenceCodes.delete(job.requestId);
-    emitDomesticRequest(job, "domestic.work_finished");
-    res.json(job);
+    const payload = await getDomesticRequest(job.requestId);
+    emitDomesticRequest(payload, "domestic.work_finished");
+    res.json(payload);
   } catch (error) {
     console.error(error.message);
     res.status(500).json({ error: "Unable to check the presence scan" });
