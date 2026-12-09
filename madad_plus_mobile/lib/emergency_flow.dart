@@ -4134,7 +4134,7 @@ class _DemoProviderRow extends StatelessWidget {
 
 String _scheduleLabel(BuildContext context, DateTime? scheduledAt) {
   if(scheduledAt == null) {
-    return 'As soon as possible';
+    return 'Book now';
   }
 
   final localizations = MaterialLocalizations.of(context);
@@ -4966,17 +4966,16 @@ class _ServiceScheduleScreen extends StatelessWidget {
       return;
     }
 
-    final time = await showTimePicker(
+    final start = await showModalBottomSheet<DateTime>(
       context: context,
-      initialTime: TimeOfDay.fromDateTime(now),
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder: (_) => _BookingWindowSheet(date: date, state: state),
     );
-    if(time == null) {
+    if(start == null || !context.mounted) {
       return;
     }
-
-    state.scheduleDomestic(
-      DateTime(date.year, date.month, date.day, time.hour, time.minute),
-    );
+    state.scheduleDomestic(start);
   }
 
   @override
@@ -5000,7 +4999,7 @@ class _ServiceScheduleScreen extends StatelessWidget {
           const SizedBox(height: AppSpacing.space4),
           _ChoiceCard(
             icon: Icons.bolt,
-            title: 'As soon as possible',
+            title: 'Book now',
             subtitle: 'Within about one hour',
             color: later ? AppColors.muted : AppColors.green,
             onTap: () {
@@ -5010,7 +5009,7 @@ class _ServiceScheduleScreen extends StatelessWidget {
           const SizedBox(height: AppSpacing.space3),
           _ChoiceCard(
             icon: Icons.schedule,
-            title: 'Schedule for later',
+            title: 'Book for later',
             subtitle: later
                 ? _scheduleLabel(context, state.domesticScheduledAt)
                 : 'Choose date and time',
@@ -5027,6 +5026,99 @@ class _ServiceScheduleScreen extends StatelessWidget {
             },
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _BookingWindowSheet extends StatefulWidget {
+  const _BookingWindowSheet({required this.date, required this.state});
+
+  final DateTime date;
+  final EmergencyRequestState state;
+
+  @override
+  State<_BookingWindowSheet> createState() => _BookingWindowSheetState();
+}
+
+class _BookingWindowSheetState extends State<_BookingWindowSheet> {
+  DateTime? _start;
+  Future<bool>? _availability;
+
+  void _check(DateTime start) {
+    setState(() {
+      _start = start;
+      _availability = start.isBefore(DateTime.now())
+          ? null : widget.state.domesticWindowAvailable(start);
+    });
+  }
+
+  Future<void> _pickStart() async {
+    final time = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(_start ?? DateTime.now()),
+    );
+    if(time == null || !mounted) return;
+    final date = widget.date;
+    _check(DateTime(date.year, date.month, date.day, time.hour, time.minute));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final start = _start;
+    final end = start?.add(const Duration(hours: 2));
+    final locale = MaterialLocalizations.of(context);
+    String time(DateTime instant) => locale.formatTimeOfDay(TimeOfDay.fromDateTime(instant));
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.all(AppSpacing.space5),
+        child: FutureBuilder<bool>(
+          key: ValueKey(_availability),
+          future: _availability,
+          builder: (context, snapshot) {
+            final available = snapshot.connectionState == ConnectionState.done &&
+                snapshot.data == true;
+            final message = switch ((start, snapshot.connectionState)) {
+              (null, _) => 'Choose a start time.',
+              (_, ConnectionState.none) => 'Choose a time in the future.',
+              (_, ConnectionState.waiting) => 'Checking availability…',
+              _ when snapshot.hasError => 'Availability could not be checked.',
+              _ when available => 'This time is available.',
+              _ => 'This time overlaps another job. Choose a different time.',
+            };
+            return SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _SecondaryButton(
+                    label: start == null ? 'From: Choose time' : 'From: ${time(start)}',
+                    onPressed: _pickStart,
+                  ),
+                  const SizedBox(height: AppSpacing.space3),
+                  Text(end == null ? 'To: —' : 'To: ${time(end)}'
+                      '${end.day == widget.date.day ? '' : ' (${locale.formatMediumDate(end)})'}'),
+                  const SizedBox(height: AppSpacing.space3),
+                  Semantics(liveRegion: true, child: Text(message)),
+                  if(snapshot.hasError && start != null)
+                    TextButton(onPressed: () => _check(start), child: const Text('Try again')),
+                  const SizedBox(height: AppSpacing.space4),
+                  _ActionButton(
+                    label: 'Confirm',
+                    onPressed: available && start != null ? () {
+                      if(start.isAfter(DateTime.now())) {
+                        Navigator.of(context).pop(start);
+                      }
+                      else {
+                        _check(start);
+                      }
+                    } : null,
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
       ),
     );
   }
@@ -5165,6 +5257,22 @@ class _DomesticJobScreenState extends State<_DomesticJobScreen> {
 
     if(showingProfile) {
       return providerProfile(context, state);
+    }
+
+    final booking = state.domesticBooking;
+    if(booking != null && booking.waitingToStart && booking.finishedAt == null) {
+      return _FlowFrame(
+        title: booking.scheduledAt == null ? 'Request accepted' : 'Scheduled request',
+        tab: _UserTab.services,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if(booking.scheduledAt case final scheduledAt?)
+              Text(_scheduleLabel(context, scheduledAt.toLocal())),
+            const Text('Your provider will let you know when they start the job.'),
+          ],
+        ),
+      );
     }
 
     return switch(state.domesticJob) {
@@ -6325,7 +6433,7 @@ class _ProviderDashboardScreenState extends State<_ProviderDashboardScreen> {
   }
 
   bool _jobIsSettled(DomesticBooking job) {
-    return job.finalTotal != null ||
+    return job.finishedAt != null || job.finalTotal != null ||
         job.receiptStatus == 'ACCEPTED' ||
         job.receiptStatus == 'DECLINED';
   }
@@ -6563,6 +6671,15 @@ class _ProviderDashboardScreenState extends State<_ProviderDashboardScreen> {
                 ],
               ),
           ],
+          if(onJob && state.activeJobId != null) ...[
+            const SizedBox(height: AppSpacing.space4),
+            _ActionButton(label: 'Resume current job', onPressed: state.resumeProviderJob),
+            const SizedBox(height: AppSpacing.space2),
+            _SecondaryButton(
+              label: 'Mark available',
+              onPressed: state.providerJobActionPending ? null : state.markProviderAvailable,
+            ),
+          ],
           const SizedBox(height: AppSpacing.space5),
           _providerSectionLabel(context, 'INSPECTION FEE'),
           const SizedBox(height: AppSpacing.space2),
@@ -6707,8 +6824,15 @@ class _ProviderDashboardScreenState extends State<_ProviderDashboardScreen> {
   }
 }
 
-class _ProviderIncomingScreen extends StatelessWidget {
+class _ProviderIncomingScreen extends StatefulWidget {
   const _ProviderIncomingScreen();
+
+  @override
+  State<_ProviderIncomingScreen> createState() => _ProviderIncomingScreenState();
+}
+
+class _ProviderIncomingScreenState extends State<_ProviderIncomingScreen> {
+  bool _scheduled = false;
 
   String _scheduledJobLabel(BuildContext context, DateTime scheduledAt) {
     final local = scheduledAt.toLocal();
@@ -6721,7 +6845,7 @@ class _ProviderIncomingScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = context.watch<EmergencyRequestState>();
-    final incoming = state.incomingJobs;
+    final jobs = _scheduled ? state.scheduledJobs : state.incomingJobs;
     final textTheme = Theme.of(context).textTheme;
 
     return _FlowFrame(
@@ -6733,15 +6857,29 @@ class _ProviderIncomingScreen extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if(incoming.isEmpty)
+          SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment(value: false, label: Text('Incoming')),
+              ButtonSegment(value: true, label: Text('Scheduled')),
+            ],
+            selected: {_scheduled},
+            showSelectedIcon: false,
+            onSelectionChanged: (selection) => setState(() => _scheduled = selection.single),
+          ),
+          const SizedBox(height: AppSpacing.space4),
+          if(state.domesticNotice case final notice?) ...[
+            _ErrorNotice(message: notice),
+            const SizedBox(height: AppSpacing.space3),
+          ],
+          if(jobs.isEmpty)
             Text(
-              'No new requests.',
+              _scheduled ? 'No scheduled requests.' : 'No new requests.',
               style: textTheme.bodyLarge?.copyWith(
                 color: AppColors.muted,
                 height: 1.4,
               ),
             ),
-          for(final job in incoming) ...[
+          for(final job in jobs) ...[
             Material(
               color: AppColors.surface,
               borderRadius: BorderRadius.circular(14),
@@ -6790,13 +6928,19 @@ class _ProviderIncomingScreen extends StatelessWidget {
                     ],
                     if (job.photoIds.isNotEmpty) JobPhotoList.booking(job.requestId, job.photoIds),
                     const SizedBox(height: AppSpacing.space4),
-                    Row(
+                    if(_scheduled)
+                      _ActionButton(
+                        label: 'Start job',
+                        onPressed: state.activeJobId != null || state.providerJobActionPending
+                            ? null : () => state.startScheduledJob(job.requestId),
+                      )
+                    else Row(
                       children: [
                         Expanded(
                           child: _ActionButton(
                             label: 'Accept',
                             color: AppColors.green,
-                            onPressed: () {
+                            onPressed: state.providerJobActionPending ? null : () {
                               state.acceptIncomingJob(job.requestId);
                             },
                           ),
@@ -6833,18 +6977,13 @@ class _ProviderRequestScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final state = context.watch<EmergencyRequestState>();
     final job = state.openedJob;
-    final onJob = state.providerDuty == ProviderDuty.onJob;
     final pending = job?.status == 'PENDING';
-    final canAccept = pending && !onJob;
     final String? reason;
     if(job == null) {
       reason = 'This request is no longer on this phone.';
     }
     else if(!pending) {
       reason = 'This request was already accepted.';
-    }
-    else if(onJob) {
-      reason = 'Finish the active job before taking this one.';
     }
     else {
       reason = null;
@@ -6891,11 +7030,11 @@ class _ProviderRequestScreen extends StatelessWidget {
             Text(reason, style: Theme.of(context).textTheme.bodyLarge),
           ],
           const SizedBox(height: AppSpacing.space5),
-          if(canAccept) ...[
+          if(pending) ...[
             _ActionButton(
               label: 'Accept job',
               color: AppColors.green,
-              onPressed: state.acceptJob,
+              onPressed: state.providerJobActionPending ? null : state.acceptJob,
             ),
             const SizedBox(height: AppSpacing.space3),
           ],
