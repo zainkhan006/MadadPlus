@@ -4482,7 +4482,7 @@ Future<void> _showProviderSort(
                               RadioListTile<ProviderSortBy>(
                                 value: ProviderSortBy.distance,
                                 title: Text(
-                                  'Sort by distance, lowest to highest',
+                                  'Sort by distance, nearest to farthest',
                                   style: optionStyle,
                                 ),
                                 activeColor: AppColors.blue,
