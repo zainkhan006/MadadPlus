@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
@@ -15,7 +16,9 @@ import 'package:madad_plus_mobile/services/emergency_service.dart';
 import 'package:madad_plus_mobile/services/emergency_socket_service.dart';
 import 'package:madad_plus_mobile/services/provider_notifier.dart';
 import 'package:madad_plus_mobile/theme/app_theme.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -1413,6 +1416,241 @@ void main() {
     });
   }
 
+  testWidgets('home has no tracking carousel without an open booking', (tester) async {
+    final session = await homeWithBookings(tester, (_) {});
+
+    expect(session.state.currentScreen, EmergencyScreen.home);
+    expect(find.text('How can we help?'), findsOneWidget);
+    expect(find.text('Emergency help'), findsOneWidget);
+    expect(find.text('Find a service provider'), findsOneWidget);
+    expect(find.byKey(const Key('home-tracking')), findsNothing);
+    expect(find.byKey(const ValueKey('tracking-dot-0')), findsNothing);
+  });
+
+  testWidgets('the newest booking is the first card and a swipe shows the older one', (tester) async {
+    final now = DateTime.now();
+    await homeWithBookings(tester, (session) {
+      addTrackedCall(
+        session,
+        trackedCall('amb-old', status: 'QUEUED'),
+        now.subtract(const Duration(minutes: 10)),
+      );
+      addTrackedJob(session, trackedJob('job-new'), now.subtract(const Duration(minutes: 1)));
+    });
+    expect(find.text('How can we help?'), findsOneWidget);
+    expect(find.text('Emergency help'), findsOneWidget);
+    expect(find.text('Find a service provider'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('home-tracking')));
+    await tester.pump();
+
+    final worker = tester.widget<Material>(find.byKey(const ValueKey('tracking-card-job-new')));
+    expect(worker.color, const Color(0xFF00594F));
+    expect(inCard('job-new', 'Waiting for a worker'), findsOneWidget);
+    expect(tester.widget<Text>(find.text('Waiting for a worker')).style?.color, Colors.white);
+    for(final heading in ['Worker Name', 'Job Type', 'ETA', 'Worker Phone']) {
+      expect(inCard('job-new', heading), findsOneWidget);
+    }
+    for(final slot in [1, 2, 3]) {
+      expect(slotValue(tester, 'job-new', slot), '');
+    }
+    expect(dotColor(tester, 0), Colors.white);
+    expect(dotColor(tester, 1), Colors.transparent);
+
+    await swipeTracking(tester);
+
+    final ambulance = tester.widget<Material>(find.byKey(const ValueKey('tracking-card-amb-old')));
+    expect(ambulance.color, const Color(0xFFA6051A));
+    expect(inCard('amb-old', 'Waiting for a driver'), findsOneWidget);
+    expect(tester.widget<Text>(find.text('Waiting for a driver')).style?.color, Colors.white);
+    for(final heading in ['Driver name', 'Amb label', 'ETA', 'Driver Phone']) {
+      expect(inCard('amb-old', heading), findsOneWidget);
+    }
+    for(final slot in [1, 2, 3]) {
+      expect(slotValue(tester, 'amb-old', slot), '');
+    }
+    expect(dotColor(tester, 0), Colors.transparent);
+    expect(dotColor(tester, 1), Colors.white);
+  });
+
+  testWidgets('each ambulance card keeps its own countdown and the hospital leg shows the hospital', (tester) async {
+    final now = DateTime.now();
+    await homeWithBookings(tester, (session) {
+      addTrackedCall(
+        session,
+        trackedCall(
+          'amb-coming',
+          assignment: const AmbulanceAssignment(
+            id: 'amb-1',
+            label: 'A-01',
+            driverName: 'Sara Khan',
+            driverPhone: '+92 300 1111111',
+          ),
+          updatedAt: now,
+        ),
+        now,
+      );
+      addTrackedCall(
+        session,
+        trackedCall(
+          'amb-here',
+          assignment: const AmbulanceAssignment(
+            id: 'amb-2',
+            label: 'A-02',
+            driverName: 'Hassan Ali',
+            driverPhone: '+92 301 1234567',
+          ),
+          updatedAt: now.subtract(const Duration(seconds: 60)),
+        ),
+        now.subtract(const Duration(minutes: 1)),
+      );
+      addTrackedCall(
+        session,
+        trackedCall(
+          'amb-hospital',
+          status: 'PICKED_UP',
+          assignment: const AmbulanceAssignment(
+            id: 'amb-3',
+            label: 'A-03',
+            driverName: 'Bilal Khan',
+            driverPhone: '+92 302 7654321',
+          ),
+          hospitalName: 'South City Hospital',
+        ),
+        now.subtract(const Duration(minutes: 2)),
+      );
+    });
+    await tester.ensureVisible(find.byKey(const Key('home-tracking')));
+    await tester.pump();
+
+    expect(slotValue(tester, 'amb-coming', 0), 'Sara Khan');
+    expect(slotValue(tester, 'amb-coming', 1), 'A-01');
+    expect(slotValue(tester, 'amb-coming', 2), matches(RegExp(r'^Here in 1[45] seconds$')));
+    expect(slotValue(tester, 'amb-coming', 3), '+92 300 1111111');
+    expect(inCard('amb-coming', 'Driver Phone'), findsOneWidget);
+
+    await swipeTracking(tester);
+    expect(slotValue(tester, 'amb-here', 0), 'Hassan Ali');
+    expect(slotValue(tester, 'amb-here', 2), 'At your location');
+    expect(slotValue(tester, 'amb-here', 3), '+92 301 1234567');
+
+    await swipeTracking(tester);
+    expect(slotValue(tester, 'amb-hospital', 1), 'A-03');
+    expect(slotValue(tester, 'amb-hospital', 2), 'Going to the hospital');
+    expect(slotValue(tester, 'amb-hospital', 3), 'South City Hospital');
+    expect(inCard('amb-hospital', 'Driver Phone'), findsNothing);
+    expect(find.text('+92 302 7654321'), findsNothing);
+  });
+
+  testWidgets('an assigned worker card shows ETA unavailable', (tester) async {
+    await homeWithBookings(tester, (session) {
+      addTrackedJob(session, trackedJob('job-on', status: 'ACCEPTED'), DateTime.now());
+    });
+    await tester.ensureVisible(find.byKey(const Key('home-tracking')));
+    await tester.pump();
+
+    expect(slotValue(tester, 'job-on', 0), 'Karachi Plumbers');
+    expect(slotValue(tester, 'job-on', 1), 'Plumber');
+    expect(slotValue(tester, 'job-on', 2), 'ETA unavailable');
+    expect(slotValue(tester, 'job-on', 3), '+92 321 5550000');
+    expect(tester.widget<Text>(find.text('ETA unavailable')).style?.color, Colors.white);
+    expect(find.byKey(const ValueKey('tracking-dot-0')), findsNothing);
+  });
+
+  testWidgets('a tap opens that booking and Back returns to the same carousel', (tester) async {
+    final now = DateTime.now();
+    final session = await homeWithBookings(tester, (session) {
+      addTrackedCall(
+        session,
+        trackedCall(
+          'amb-coming',
+          assignment: const AmbulanceAssignment(
+            id: 'amb-1',
+            label: 'A-01',
+            driverName: 'Sara Khan',
+            driverPhone: '+92 300 1111111',
+          ),
+          updatedAt: now,
+        ),
+        now,
+      );
+      addTrackedJob(session, trackedJob('job-wait'), now.subtract(const Duration(minutes: 1)));
+    });
+    await tester.ensureVisible(find.byKey(const Key('home-tracking')));
+    await tester.pump();
+
+    await tester.tap(find.text('+92 300 1111111'));
+    await pumpAsync(tester);
+    expect(session.state.currentScreen, EmergencyScreen.emergencyAssigned);
+    expect(session.state.requestId, 'amb-coming');
+    expect(find.text('Help assigned'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Back'));
+    await pumpAsync(tester);
+    expect(session.state.currentScreen, EmergencyScreen.home);
+    expect(session.state.requestId, isNull);
+    expect(find.byKey(const ValueKey('tracking-card-amb-coming')), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('home-tracking')));
+    await tester.pump();
+    await swipeTracking(tester);
+    await tester.tap(find.byKey(const ValueKey('tracking-card-job-wait')));
+    await pumpAsync(tester);
+    expect(session.state.currentScreen, EmergencyScreen.domesticJob);
+    expect(session.state.domesticBooking?.requestId, 'job-wait');
+
+    await tapText(tester, 'Home');
+    await pumpAsync(tester);
+    expect(session.state.domesticBooking, isNull);
+    expect(find.byKey(const ValueKey('tracking-dot-1')), findsOneWidget);
+  });
+
+  testWidgets('a second booking from home leaves the first one in the carousel', (tester) async {
+    final session = await homeWithBookings(tester, (session) {
+      addTrackedJob(
+        session,
+        trackedJob('job-first'),
+        DateTime.now().subtract(const Duration(minutes: 5)),
+      );
+    });
+    expect(find.byKey(const ValueKey('tracking-card-job-first')), findsOneWidget);
+
+    await tapText(tester, 'Emergency help');
+    await tapText(tester, 'Ambulance');
+    session.state.setTestAmbulanceRequest(
+      latitude: 24.8138,
+      longitude: 67.0300,
+      address: 'Clifton Block 5',
+      incident: 'Accident',
+      people: 2,
+    );
+    await tester.pump();
+    await tapText(tester, 'CONTINUE');
+    session.state.goTo(EmergencyScreen.emergencyDetails);
+    await tester.pump();
+    await tapText(tester, 'CONTINUE NOW');
+    session.api.scriptedEmergencyResult = const EmergencyRequestResult(
+      requestId: 'amb-second',
+      status: 'QUEUED',
+      assignedAmbulance: null,
+      consideredNearest: null,
+      searching: true,
+    );
+    await tapText(tester, 'REQUEST NOW');
+    await pumpAsync(tester);
+    expect(session.state.currentScreen, EmergencyScreen.emergencySearch);
+
+    await tester.tap(find.byTooltip('Back'));
+    await pumpAsync(tester);
+    expect(session.state.currentScreen, EmergencyScreen.home);
+    await tester.ensureVisible(find.byKey(const Key('home-tracking')));
+    await tester.pump();
+    expect(inCard('amb-second', 'Waiting for a driver'), findsOneWidget);
+    expect(find.byKey(const ValueKey('tracking-dot-1')), findsOneWidget);
+
+    await swipeTracking(tester);
+    expect(inCard('job-first', 'Waiting for a worker'), findsOneWidget);
+  });
+
   test('callerMessageFrom reads only the caller message', () {
     expect(
       callerMessageFrom({'callerMessage': 'Your ambulance has changed to A-02.'}),
@@ -1808,14 +2046,14 @@ void main() {
 
       await tapText(tester, 'Sort');
       await tester.pumpAndSettle();
-      expect(find.text('Rating'), findsOneWidget);
-      expect(find.text('Distance'), findsOneWidget);
-      expect(find.byTooltip('Ascending'), findsOneWidget);
+      expect(find.text('Sort by rating, highest to lowest'), findsOneWidget);
+      expect(find.text('Sort by distance, nearest to farthest'), findsOneWidget);
+      expect(find.byTooltip('Ascending'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   }
 
-  testWidgets('Sort applies both directions, preserves ties and works with Filter', (tester) async {
+  testWidgets('Sort uses the two fixed orders, preserves ties and works with Filter', (tester) async {
     final requests = <Uri>[];
     final session = testSession(providerDistanceGet: (uri) async {
       requests.add(uri);
@@ -1852,37 +2090,29 @@ void main() {
     await tester.pumpAndSettle();
     final apply = find.widgetWithText(FilledButton, 'Apply');
     expect(tester.widget<FilledButton>(apply).onPressed, isNull);
-    await tapText(tester, 'Distance');
-    await tester.tap(find.byTooltip('Ascending'));
+    await tapText(tester, 'Sort by distance, nearest to farthest');
     await tester.pumpAndSettle();
     expect(cardOrder(), original);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(cardOrder(), original);
 
-    Future<void> applySort(String label, {required bool ascending}) async {
+    Future<void> applySort(String label) async {
       await tapText(tester, 'Sort');
       await tester.pumpAndSettle();
       await tapText(tester, label);
-      final otherDirection = find.byTooltip(ascending ? 'Descending' : 'Ascending');
-      if(otherDirection.evaluate().isNotEmpty) {
-        await tester.tap(otherDirection);
-        await tester.pumpAndSettle();
-      }
       await tapText(tester, 'Apply');
       await tester.pumpAndSettle();
     }
 
     await tapText(tester, 'Same distance A');
-    await applySort('Distance', ascending: true);
+    await applySort('Sort by distance, nearest to farthest');
     expect(cardOrder(), ['Nearest AC', 'Same distance A', 'Same distance B', 'Missing pin', 'No road']);
     expect(session.state.chosenProvider?.name, 'Same distance A');
-    await applySort('Distance', ascending: false);
-    expect(cardOrder(), ['Same distance A', 'Same distance B', 'Nearest AC', 'Missing pin', 'No road']);
-    await applySort('Rating', ascending: true);
-    expect(cardOrder(), ['Missing pin', 'No road', 'Same distance A', 'Same distance B', 'Nearest AC']);
-    await applySort('Rating', ascending: false);
+    expect(session.state.providerSort, (by: ProviderSortBy.distance, ascending: true));
+    await applySort('Sort by rating, highest to lowest');
     expect(cardOrder(), ['Nearest AC', 'Same distance A', 'Same distance B', 'No road', 'Missing pin']);
+    expect(session.state.providerSort, (by: ProviderSortBy.rating, ascending: false));
 
     await tapText(tester, 'Filter');
     await tester.pumpAndSettle();
@@ -1902,7 +2132,7 @@ void main() {
   testWidgets('provider sort survives restart and is scoped to the caller', (tester) async {
     final first = testSession();
     await reachHome(tester, first.state);
-    await first.state.applyProviderSort(ProviderSortBy.rating, ascending: false);
+    await first.state.applyProviderSort(ProviderSortBy.rating);
     await tester.pumpWidget(const SizedBox());
     first.state.dispose();
 
@@ -1933,6 +2163,49 @@ void main() {
     await tester.pumpAndSettle();
     expect(next.state.providerSort, isNull);
     expect(next.state.providersForTrade.first.name, 'Carpenter low rating');
+  });
+
+  testWidgets('an older opposite sort opens in the only remaining direction', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'providerSort:user-demo': 'rating:asc',
+    });
+    final ratingSession = testSession();
+    ratingSession.api.providers
+      ..clear()
+      ..addAll([
+        sortProvider('Low rating', trade: 'Plumber', rating: 2),
+        sortProvider('High rating', trade: 'Plumber', rating: 5),
+      ]);
+    await reachHome(tester, ratingSession.state);
+    await tapText(tester, 'Services');
+    await tapText(tester, 'Plumber');
+    await tester.pumpAndSettle();
+    expect(ratingSession.state.providerSort, (by: ProviderSortBy.rating, ascending: false));
+    expect(ratingSession.state.providersForTrade.first.name, 'High rating');
+
+    await tester.pumpWidget(const SizedBox());
+    ratingSession.state.dispose();
+    SharedPreferences.setMockInitialValues({
+      'providerSort:user-demo': 'distance:desc',
+    });
+    final distanceSession = testSession(providerDistanceGet: (_) async {
+      return distanceTable([900, 200]);
+    });
+    distanceSession.api.providers
+      ..clear()
+      ..addAll([
+        sortProvider('Far worker', trade: 'Plumber', latitude: 24.9),
+        sortProvider('Near worker', trade: 'Plumber', latitude: 24.81),
+      ]);
+    await reachHome(tester, distanceSession.state);
+    await distanceSession.state.saveHomePlace(
+      address: 'Home pin', latitude: 24.8, longitude: 67.04,
+    );
+    await tapText(tester, 'Services');
+    await tapText(tester, 'Plumber');
+    await tester.pumpAndSettle();
+    expect(distanceSession.state.providerSort, (by: ProviderSortBy.distance, ascending: true));
+    expect(distanceSession.state.providersForTrade.first.name, 'Near worker');
   });
 
   testWidgets('changing Home discards a road distance that is still pending', (tester) async {
@@ -1994,6 +2267,116 @@ void main() {
     expect(find.text('Distance unavailable'), findsOneWidget);
   });
 
+  testWidgets('worker can retry the same presence QR without a duplicate submission', (tester) async {
+    final session = testSession();
+    await reachHome(tester, session.state);
+    session.api.jobs.add(presenceTestJob);
+    session.state.providerJobs = [presenceTestJob];
+    session.state.activeJobId = presenceTestJob.requestId;
+    session.state.goTo(EmergencyScreen.providerScan);
+    await pumpAsync(tester);
+
+    const capture = BarcodeCapture(barcodes: [
+      Barcode(format: BarcodeFormat.code128, rawValue: 'unrelated barcode'),
+      Barcode(format: BarcodeFormat.qrCode, rawValue: 'presence-dom-1'),
+    ]);
+    final scanner = tester.widget<MobileScanner>(find.byType(MobileScanner));
+    session.api.presenceScanError = const ApiException(
+      'Both phones need to be at the job', statusCode: 409,
+    );
+    scanner.onDetect!(capture);
+    scanner.onDetect!(capture);
+    await pumpAsync(tester);
+    expect(session.api.scannedCodes, ['presence-dom-1']);
+    expect(find.text('Both phones need to be at the job'), findsOneWidget);
+    scanner.onDetect!(capture);
+    expect(session.api.scannedCodes, hasLength(1));
+    await tapText(tester, 'Try again');
+    session.api.presenceScanError = null;
+    scanner.onDetect!(capture);
+    scanner.onDetect!(capture);
+    await pumpAsync(tester);
+    expect(session.api.scannedCodes, ['presence-dom-1', 'presence-dom-1']);
+    expect(find.text('Payment received'), findsOneWidget);
+  });
+
+  testWidgets('presence QR expires on resume and can be regenerated after a failed request', (tester) async {
+    final session = testSession();
+    await reachHome(tester, session.state);
+    session.api.presenceCodeLifetime = const Duration(seconds: 2);
+    session.state.domesticBooking = presenceTestJob;
+    session.state.domesticJob = DomesticJob.presence;
+    session.state.goTo(EmergencyScreen.domesticJob);
+    await tester.pumpAndSettle();
+
+    final qr = find.byType(QrImageView);
+    final countdown = find.text('The qr code will expire in:').hitTestable();
+    final regenerate = find.text('Generate new QR code').hitTestable();
+    expect(find.text('Hold this up for the worker to scan.'), findsOneWidget);
+    expect(find.text('Test User'), findsOneWidget);
+    expect(qr, findsOneWidget);
+    expect(countdown, findsOneWidget);
+    expect(regenerate, findsNothing);
+    final qrBeforeExpiry = tester.getRect(qr);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(seconds: 2)));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await pumpAsync(tester);
+    expect(countdown, findsNothing);
+    expect(regenerate, findsOneWidget);
+    expect(tester.getRect(qr), qrBeforeExpiry);
+    expect(tester.getSize(find.widgetWithText(FilledButton, 'Generate new QR code')).width, qrBeforeExpiry.width);
+    expect(session.api.presenceCodeCalls, 1);
+
+    session.api.presenceCodeError = const ApiException('Could not generate a code.');
+    await tester.tap(regenerate);
+    await pumpAsync(tester);
+    expect(find.text('Could not generate a code.'), findsOneWidget);
+    expect(countdown, findsNothing);
+    expect(qr, findsOneWidget);
+
+    session.api.presenceCodeError = null;
+    session.api.presenceCodeLifetime = const Duration(seconds: 30);
+    await tester.tap(regenerate);
+    await pumpAsync(tester);
+    expect(session.api.presenceCodeCalls, 3);
+    expect(countdown, findsOneWidget);
+    expect(find.text('30s').hitTestable(), findsOneWidget);
+    expect(regenerate, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('screenshots are blocked only while the presence QR page is open', (tester) async {
+    final calls = <Object?>[];
+    const channel = MethodChannel('com.madadplus/screen_secure');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.arguments);
+      return null;
+    });
+    addTearDown(() {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+    });
+
+    final session = testSession();
+    await reachHome(tester, session.state);
+    expect(calls, isEmpty);
+
+    session.state.domesticBooking = presenceTestJob;
+    session.state.domesticJob = DomesticJob.presence;
+    session.state.goTo(EmergencyScreen.domesticJob);
+    await tester.pumpAndSettle();
+    expect(find.text('Hold this up for the worker to scan.'), findsOneWidget);
+    expect(calls, [true]);
+
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.text('Hold this up for the worker to scan.'), findsNothing);
+    expect(calls, [true, false]);
+  });
+
   testWidgets('a user books a plumber and accepts the repair total', (
     WidgetTester tester,
   ) async {
@@ -2028,7 +2411,7 @@ void main() {
     expect(find.text('Confirm your request'), findsOneWidget);
     expect(find.text('Plumber'), findsOneWidget);
     expect(
-      find.text('Pipe leak\nClifton Block 5\nAs soon as possible'),
+      find.text('Pipe leak\nClifton Block 5\nBook now'),
       findsOneWidget,
     );
     expect(find.textContaining('Rs. 500'), findsOneWidget);
@@ -2117,7 +2500,7 @@ void main() {
     await pumpAsync(tester);
     expect(find.text('Hold this up for the worker to scan.'), findsOneWidget);
     expect(find.text('Test User'), findsOneWidget);
-    expect(session.state.presenceCode, 'presence-dom-1');
+    expect(find.byType(QrImageView), findsOneWidget);
     expect(find.text('How was Karachi Plumbers?'), findsNothing);
 
     for(final listener in List.of(session.api.listeners)) {
@@ -2186,7 +2569,7 @@ void main() {
     expect(find.text('Provider dashboard'), findsOneWidget);
   });
 
-  testWidgets('a busy provider cannot take a second job until the first is done', (
+  testWidgets('a busy provider can accept a booking window but cannot start the second job', (
     WidgetTester tester,
   ) async {
     final session = testSession();
@@ -2242,11 +2625,15 @@ void main() {
 
     session.state.openJob('job-2');
     await tester.pump();
-    expect(
-      find.text('Finish the active job before taking this one.'),
-      findsOneWidget,
-    );
-    expect(find.text('Accept job'), findsNothing);
+    await tapText(tester, 'Accept job');
+    expect(session.state.activeJobId, 'job-1');
+    await tapText(tester, 'Scheduled');
+    expect(find.text('Tap install'), findsOneWidget);
+    expect(tester.widget<ElevatedButton>(find.widgetWithText(ElevatedButton, 'Start job')).onPressed, isNull);
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pump();
+    await tapText(tester, 'Resume current job');
+    expect(find.text('Arrived'), findsOneWidget);
   });
 
   testWidgets('the incoming requests count follows arrivals and cancels', (
@@ -2560,6 +2947,83 @@ void main() {
     expect(find.text('Clifton Block 2'), findsOneWidget);
     expect(find.text('Accept'), findsNWidgets(2));
     expect(find.text('Decline'), findsNWidgets(2));
+  });
+
+  testWidgets('booking window picker shows a conflict and calculates the end time', (tester) async {
+    final session = testSession();
+    await reachHome(tester, session.state);
+    session.state.chooseProvider(session.api.providers.single);
+    session.state.goTo(EmergencyScreen.serviceSchedule);
+    await tester.pump();
+    await tapText(tester, 'Book for later');
+    final today = DateTime.now();
+    final tomorrow = DateTime(today.year, today.month, today.day + 1);
+    if(today.month != tomorrow.month) {
+      final nextMonth = find.byTooltip('Next month');
+      await tester.tap(nextMonth);
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.descendant(
+      of: find.byType(DatePickerDialog), matching: find.text('${tomorrow.day}'),
+    ).first);
+    await tapText(tester, 'OK');
+    await tester.pumpAndSettle();
+
+    Future<void> chooseTime() async {
+      await tester.tap(find.textContaining('From:'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.keyboard_outlined));
+      await tester.pumpAndSettle();
+      final fields = find.descendant(of: find.byType(TimePickerDialog), matching: find.byType(TextField));
+      await tester.enterText(fields.at(0), '9');
+      await tester.enterText(fields.at(1), '25');
+      await tapText(tester, 'AM');
+      await tapText(tester, 'OK');
+      await tester.pumpAndSettle();
+    }
+
+    session.api.windowAvailable = false;
+    await chooseTime();
+    expect(find.text('To: 11:25 AM'), findsOneWidget);
+    expect(find.textContaining('overlaps another job'), findsOneWidget);
+    expect(tester.widget<ElevatedButton>(find.widgetWithText(ElevatedButton, 'Confirm')).onPressed, isNull);
+    session.api.windowAvailable = true;
+    await chooseTime();
+    expect(find.text('This time is available.'), findsOneWidget);
+    await tapText(tester, 'Confirm');
+    expect(session.state.domesticScheduledAt, DateTime(tomorrow.year, tomorrow.month, tomorrow.day, 9, 25));
+  });
+
+  testWidgets('booking window request moves to Scheduled and starts on demand', (tester) async {
+    final session = testSession();
+    session.api.jobs.add(session.api.booking(
+      requestId: 'later', description: 'Fix pipe', address: 'Clifton',
+      scheduledAt: DateTime(2027, 1, 8, 15, 30),
+    ));
+    await reachSignIn(tester, session.state);
+    await submitStaffName(tester, 'Sign in as provider', 'Karachi Plumbers');
+    await tapText(tester, 'VERIFY');
+    await pumpAsync(tester);
+    await tapText(tester, 'Incoming requests');
+    expect(find.text('Fix pipe'), findsOneWidget);
+    await tapText(tester, 'Accept');
+    expect(session.state.providerDuty, ProviderDuty.available);
+    expect(find.text('No new requests.'), findsOneWidget);
+    await tapText(tester, 'Scheduled');
+    expect(find.text('Fix pipe'), findsOneWidget);
+    expect(find.text('Accept'), findsNothing);
+    await session.state.loadProviderJobs();
+    await tester.pump();
+    expect(find.text('Fix pipe'), findsOneWidget);
+    await tapText(tester, 'Start job');
+    expect(session.state.currentScreen, EmergencyScreen.providerEnRoute);
+    expect(session.state.providerDuty, ProviderDuty.onJob);
+    session.state.goTo(EmergencyScreen.providerDashboard);
+    await tester.pump();
+    await tapText(tester, 'Mark available');
+    expect(session.state.activeJobId, isNull);
+    expect(session.state.providerDuty, ProviderDuty.available);
+    expect(session.api.jobs.single.finishedAt, isNotNull);
   });
 
   testWidgets('accepting a request opens the usual screens', (
@@ -2911,6 +3375,11 @@ void main() {
 
     expect(find.text('How was Karachi Plumbers?'), findsOneWidget);
     expect(session.state.amountOwed, 'Amount owed: Rs. 500');
+    await tapText(tester, 'Home');
+    await pumpAsync(tester);
+    expect(find.text('How can we help?'), findsOneWidget);
+    expect(find.byKey(const Key('home-tracking')), findsNothing);
+    expect(find.text('Generate new QR code'), findsNothing);
     expect(find.text('Cash'), findsNothing);
     expect(find.text('JazzCash'), findsNothing);
     expect(find.text('Other'), findsNothing);
@@ -3226,12 +3695,17 @@ class FakeEmergencyService extends EmergencyService {
   double? reassignLng;
   ApiException? reassignError;
   ApiException? acceptError;
+  bool windowAvailable = true;
+
+  @override
+  Future<bool> domesticWindowAvailable(String providerId, DateTime start) async => windowAvailable;
   EmergencyCall? portalCall;
   String? portalStatus;
   final jobs = <DomesticBooking>[];
   final listeners = <void Function(DomesticBooking booking, [String event])>[];
   EmergencyRequestResult? scriptedEmergencyResult;
   EmergencyCall? savedCall;
+  final savedCalls = <String, EmergencyCall>{};
   Exception? scriptedEmergencyError;
 
   final ambulances = [
@@ -3280,6 +3754,9 @@ class FakeEmergencyService extends EmergencyService {
     double? lng,
     String? userId,
     DateTime? scheduledAt,
+    DateTime? startedAt,
+    DateTime? finishedAt,
+    bool waitingToStart = false,
     List<String> photoIds = const [],
   }) {
     return DomesticBooking(
@@ -3300,6 +3777,9 @@ class FakeEmergencyService extends EmergencyService {
       providerLng: 67.02968,
       updatedAt: DateTime.utc(2026, 10, 29, 12),
       scheduledAt: scheduledAt,
+      startedAt: startedAt,
+      finishedAt: finishedAt,
+      waitingToStart: waitingToStart,
     );
   }
 
@@ -3360,6 +3840,9 @@ class FakeEmergencyService extends EmergencyService {
   Future<EmergencyCall> loadEmergencyRequest(String requestId) async {
     if(savedCall?.requestId == requestId) {
       return savedCall!;
+    }
+    if(savedCalls[requestId] case final call?) {
+      return call;
     }
     throw const ApiException('No saved ambulance request in this test.');
   }
@@ -3598,6 +4081,8 @@ class FakeEmergencyService extends EmergencyService {
   }) async {
     final index = jobs.indexWhere((job) => job.requestId == requestId);
     final current = jobs[index];
+    final waiting = current.scheduledAt != null || jobs.any((job) =>
+        job.startedAt != null && job.finishedAt == null);
     final accepted = DomesticBooking(
       requestId: current.requestId,
       status: 'ACCEPTED',
@@ -3613,9 +4098,34 @@ class FakeEmergencyService extends EmergencyService {
       providerLat: current.providerLat,
       providerLng: current.providerLng,
       updatedAt: current.updatedAt,
+      scheduledAt: current.scheduledAt,
+      startedAt: waiting ? null : current.updatedAt ?? DateTime.now(),
+      waitingToStart: waiting,
+      photoIds: current.photoIds,
     );
     jobs[index] = accepted;
     return accepted;
+  }
+
+  @override
+  Future<DomesticBooking> startProviderRequest(String providerId, String requestId) async {
+    final index = jobs.indexWhere((job) => job.requestId == requestId);
+    final job = jobs[index];
+    return jobs[index] = booking(
+      requestId: requestId, status: 'ACCEPTED', description: job.description,
+      address: job.address, scheduledAt: job.scheduledAt, startedAt: DateTime.now(),
+    );
+  }
+
+  @override
+  Future<DomesticBooking> finishProviderRequest(String providerId, String requestId) async {
+    final index = jobs.indexWhere((job) => job.requestId == requestId);
+    final job = jobs[index];
+    return jobs[index] = booking(
+      requestId: requestId, status: 'ACCEPTED', description: job.description,
+      address: job.address, scheduledAt: job.scheduledAt, startedAt: job.startedAt,
+      finishedAt: DateTime.now(),
+    );
   }
 
   @override
@@ -3704,17 +4214,51 @@ class FakeEmergencyService extends EmergencyService {
   }
 
   var presenceCodeCalls = 0;
+  var presenceCodeLifetime = const Duration(seconds: 30);
+  ApiException? presenceCodeError;
+  ApiException? presenceScanError;
+  final scannedCodes = <String>[];
 
   @override
-  Future<String> presenceCode({
+  Future<({String code, DateTime expiresAt})> presenceCode({
     required String requestId,
     double? lat,
     double? lng,
   }) async {
     presenceCodeCalls++;
-    return 'presence-$requestId';
+    if(presenceCodeError case final error?) throw error;
+    return (
+      code: 'presence-$requestId-$presenceCodeCalls',
+      expiresAt: DateTime.now().add(presenceCodeLifetime),
+    );
+  }
+
+  @override
+  Future<DomesticBooking> presenceScan({
+    required String requestId,
+    required String code,
+    double? lat,
+    double? lng,
+  }) async {
+    scannedCodes.add(code);
+    if(presenceScanError case final error?) throw error;
+    return jobs.singleWhere((job) => job.requestId == requestId);
   }
 }
+
+const presenceTestJob = DomesticBooking(
+  requestId: 'dom-1',
+  status: 'ACCEPTED',
+  description: 'Pipe leak',
+  address: 'Clifton Block 5',
+  userName: 'Test User',
+  providerName: 'Karachi Plumbers',
+  providerRating: 4.6,
+  inspectionFee: 500,
+  specialisationName: 'Plumber',
+  receiptStatus: 'ACCEPTED',
+  finalTotal: 2500,
+);
 
 const offeredCall = EmergencyCall(
   requestId: 'req-1',
@@ -3954,6 +4498,104 @@ Future<void> reachHome(
   await reachSignIn(tester, state);
   await submitCallerName(tester, 'hal jordan');
   await tapText(tester, 'VERIFY');
+}
+
+EmergencyCall trackedCall(
+  String id, {
+  String status = 'ASSIGNED',
+  AmbulanceAssignment? assignment,
+  String? hospitalName,
+  DateTime? updatedAt,
+}) {
+  return EmergencyCall(
+    requestId: id,
+    status: status,
+    pickupAddress: 'Clifton Block 5',
+    emergencyDescription: 'Accident',
+    peopleCount: 1,
+    callerPhone: '+92 300 0000001',
+    hospitalName: hospitalName,
+    hospitalAddress: hospitalName == null ? null : 'Clifton Block 2',
+    assignedDriverId: null,
+    assignment: assignment,
+    updatedAt: updatedAt,
+  );
+}
+
+DomesticBooking trackedJob(String id, {String status = 'PENDING'}) {
+  return DomesticBooking(
+    requestId: id,
+    status: status,
+    description: 'Kitchen sink leak',
+    address: 'Clifton Block 5',
+    userName: 'Hal Jordan',
+    userId: 'user-demo',
+    providerName: 'Karachi Plumbers',
+    providerRating: 4.6,
+    inspectionFee: 500,
+    specialisationName: 'Plumber',
+    providerId: 'prov-1',
+    providerPhone: '+92 321 5550000',
+  );
+}
+
+void addTrackedCall(TestSession session, EmergencyCall call, DateTime madeAt) {
+  session.state.emergencyRequests.add((
+    id: call.requestId,
+    address: call.pickupAddress,
+    happened: call.emergencyDescription,
+    people: call.peopleCount,
+    status: call.status,
+    madeAt: madeAt,
+    details: null,
+  ));
+  session.api.savedCalls[call.requestId] = call;
+}
+
+void addTrackedJob(TestSession session, DomesticBooking booking, DateTime madeAt) {
+  session.state.domesticHistory.add((
+    id: booking.requestId,
+    trade: 'Plumber',
+    status: 'Ongoing',
+    issue: booking.description,
+    address: booking.address,
+    owed: '',
+    madeAt: madeAt,
+  ));
+  session.api.jobs.add(booking);
+}
+
+Future<TestSession> homeWithBookings(
+  WidgetTester tester,
+  void Function(TestSession session) seed,
+) async {
+  final session = testSession();
+  await reachHome(tester, session.state);
+  await pumpAsync(tester);
+  seed(session);
+  await session.state.refreshOpenBookings();
+  await tester.pump();
+  return session;
+}
+
+Finder inCard(String id, String text) => find.descendant(
+  of: find.byKey(ValueKey('tracking-card-$id')),
+  matching: find.text(text),
+);
+
+String slotValue(WidgetTester tester, String id, int slot) =>
+    tester.widget<Text>(find.byKey(ValueKey('tracking-value-$id-$slot'))).data!;
+
+Color? dotColor(WidgetTester tester, int index) {
+  final dot = tester.widget<Container>(find.byKey(ValueKey('tracking-dot-$index')));
+  return (dot.decoration! as BoxDecoration).color;
+}
+
+Future<void> swipeTracking(WidgetTester tester) async {
+  await tester.drag(find.byKey(const Key('home-tracking')), const Offset(-500, 0));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 500));
+  await tester.pump(const Duration(milliseconds: 500));
 }
 
 Future<void> tapText(WidgetTester tester, String text) async {
